@@ -22,6 +22,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -47,10 +48,10 @@ public class MainActivity extends Activity {
     private static final int REQ_EXTRA = 101;
     private static final int REQ_FILES_LEGACY = 102;
 
-    private static final int COL_NAVY = 0xFF0B1F3B;
-    private static final int COL_TEAL = 0xFF00897B;
+    private static final int COL_NAVY = 0xFF130A33;
+    private static final int COL_VIOLET = 0xFF6D28D9;
     private static final int COL_RED = 0xFFC62828;
-    private static final int COL_BLUE = 0xFF0B4F9C;
+    private static final int COL_BLUE = 0xFF2563EB;
     private static final int COL_TEXT = 0xFF1E293B;
     private static final int COL_MUTED = 0xFF5B6B80;
     private static final int COL_LIGHT_BTN = 0xFFE6EDF7;
@@ -146,13 +147,26 @@ public class MainActivity extends Activity {
         scroll.addView(root, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_vision_logo);
+        logo.setContentDescription("Vision logo");
+        int logoSize = dp(56);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(logoSize, logoSize);
+        logoLp.setMargins(0, 0, dp(12), 0);
+        headerRow.addView(logo, logoLp);
+
         TextView title = new TextView(this);
         title.setText("VISION");
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
         title.setTextColor(COL_NAVY);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
         title.setLetterSpacing(0.12f);
-        root.addView(title);
+        headerRow.addView(title);
+        root.addView(headerRow);
 
         TextView subtitle = new TextView(this);
         subtitle.setText("Voice assistant that answers only to its enrolled speaker");
@@ -177,7 +191,7 @@ public class MainActivity extends Activity {
 
         LinearLayout sessionRow = new LinearLayout(this);
         sessionRow.setOrientation(LinearLayout.HORIZONTAL);
-        startBtn = makeButton("Start 24h Session", COL_TEAL, 0xFFFFFFFF);
+        startBtn = makeButton("Start 24h Session", COL_VIOLET, 0xFFFFFFFF);
         startBtn.setOnClickListener(v -> startSession());
         stopBtn = makeButton("Stop", COL_RED, 0xFFFFFFFF);
         stopBtn.setOnClickListener(v -> stopSession());

@@ -9,13 +9,14 @@
 - 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use a self-hosted **GPT-OSS 20B Colab brain** (auto-discovery, auto-refresh) and/or any OpenAI-compatible endpoint with a **free API key you enter in the app**. Vision never depends on Colab — without it, offline rules + your fallback key still work.
 - 🔐 **Saved mobile PIN unlock + one-time secrets:** save your numeric phone PIN encrypted with Android Keystore and say **"unlock phone"** on the lock screen. For a bank OTP/password, tap the field and say **"type otp 123456"** or **"type password ..."** — Vision types it once and never stores, speaks, logs or sends it to any AI.
 - 📱 **Phone control:** open/launch apps, tap text, type, scroll, read the screen, volume, brightness, torch, Wi-Fi/Bluetooth settings, media keys, calls, SMS, uninstall, power menu, lock/unlock screen, and file read/write/edit/delete/list/copy/move (with All-files access).
+- 🎨 **New identity:** the **Vision Portal** app icon — a glowing violet → magenta → cyan plasma ring with a particle orb, adaptive icon (API 26+), themed monochrome icon, and matching in-app header logo and violet/indigo theme.
 - ⚡ **Snappy replies:** low-reasoning GPT-OSS settings, short timeouts, cached Colab endpoint with quick fallback to Gemini so a dead Colab tunnel doesn't stall commands.
 
 ## Download
 
 Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/releases/latest)**:
 
-- `Vision-v1.1.0.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. (v1.0.1 was the previous release; use v1.1.0 or newer.)
+- `Vision-v1.1.1.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. (Includes the new Vision Portal app icon and brand colors.)
 - Minimum tested target: Android 15 (moto g35 5G class device).
 
 ## First-time setup

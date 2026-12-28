@@ -87,6 +87,7 @@ jobs:
             **Download:** `Vision-${{ github.ref_name }}.apk` (arm64-v8a, Android 8.0+)
 
             ### What it does
+            - **New Vision Portal logo & brand palette:** violet/magenta/cyan plasma-ring icon with adaptive icon, monochrome themed icon, matching in-app header logo and violet/indigo UI accents.
             - First run: record **"Hello Vision, I'm <your name>"** (3 samples). Vision builds a voiceprint and responds only to the enrolled speaker (lightweight on-device check).
             - Wake word: **"Hey Vision"**. After waking, speak a command. With no enrolled-user voice for **10 seconds**, Vision goes back to sleep and needs "Hey Vision" again.
             - Foreground service with microphone + wake lock: runs continuously for up to **24 hours**, until you say **"stop vision"** or tap Stop.
