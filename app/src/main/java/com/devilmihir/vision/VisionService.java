@@ -27,6 +27,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The 24-hour listening session.
@@ -34,9 +35,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Pipeline: AudioRecord 16 kHz -> ring buffer (for voiceprint) -> 2:1 downsample
  * to 8 kHz -> Vosk Indian-English recognizer (8 kHz model).
  *
- * State machine: sleeping -> "hey vision" + enrolled speaker -> awake ->
+ * State machine: sleeping -> "Vision" + enrolled speaker -> awake ->
  * commands (each speaker-verified) -> 10 s without verified user voice -> sleeping.
- * Session stops at 24 h, on "stop vision", from the notification, or in-app Stop.
+ * Delayed/waiting tasks (up to 24 h) run through the persisted TaskScheduler
+ * even while Vision is asleep. Session stops at 24 h, on "stop vision", from
+ * the notification, or in-app Stop.
  */
 public class VisionService extends Service implements VisionHost {
     private static final String TAG = "VisionService";
@@ -60,8 +63,10 @@ public class VisionService extends Service implements VisionHost {
     private Prefs prefs;
     private SpeechOutput speech;
     private CommandProcessor processor;
+    private TaskScheduler scheduler;
     private PowerManager.WakeLock wakeLock;
     private ExecutorService commandExecutor;
+    private final AtomicInteger pendingOps = new AtomicInteger(0);
 
     private volatile boolean running = false;
     private volatile boolean stopping = false;
@@ -89,6 +94,7 @@ public class VisionService extends Service implements VisionHost {
         prefs = new Prefs(this);
         mainHandler = new Handler(Looper.getMainLooper());
         speech = new SpeechOutput(this);
+        scheduler = new TaskScheduler(this);
         processor = new CommandProcessor(this, prefs, this, speech);
         commandExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "VisionCommand");
@@ -146,6 +152,7 @@ public class VisionService extends Service implements VisionHost {
         prefs.setModelReady(false);
         prefs.setLastError("");
         acquireWakeLock();
+        scheduler.start(this::onScheduledTaskDue);
         updateNotification();
 
         audioThread = new Thread(this::audioLoop, "VisionAudio");
@@ -155,6 +162,7 @@ public class VisionService extends Service implements VisionHost {
     @Override
     public void onDestroy() {
         running = false;
+        try { if (scheduler != null) scheduler.stop(false); } catch (Throwable ignored) {}
         if (audioThread != null) {
             try { audioThread.interrupt(); } catch (Throwable ignored) {}
             try { audioThread.join(1300); } catch (Throwable ignored) {}
@@ -232,7 +240,13 @@ public class VisionService extends Service implements VisionHost {
     private void startForegroundCompat(Notification n) {
         try {
             if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                int types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                // Camera type lets Vision take a requested photo while the app is in the background.
+                if (Build.VERSION.SDK_INT >= 30
+                        && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    types |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                }
+                startForeground(NOTIF_ID, n, types);
             } else {
                 startForeground(NOTIF_ID, n);
             }
@@ -245,12 +259,14 @@ public class VisionService extends Service implements VisionHost {
         try {
             if (!sessionStarted) return;
             String title = awake ? "Vision is awake — listening"
-                    : "Vision is sleeping — say \"Hey Vision\"";
+                    : "Vision is sleeping — say \"Vision\"";
             long elapsed = Math.max(0L, System.currentTimeMillis() - sessionStartMs);
             long left = Math.max(0L, SESSION_MAX_MS - elapsed);
             long totalMin = left / 60000L;
             String time = String.format(Locale.US, "%dh %02dm", totalMin / 60, totalMin % 60);
             String text = "Time left: " + time + " (24h max) • Enrolled speaker only";
+            int scheduled = scheduler == null ? 0 : scheduler.count();
+            if (scheduled > 0) text += " • " + scheduled + " scheduled";
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(NOTIF_ID, buildNotification(title, text));
         } catch (Throwable ignored) {}
@@ -483,6 +499,7 @@ public class VisionService extends Service implements VisionHost {
     private void dispatchCommand(String command) {
         if (command == null || command.trim().isEmpty()) return;
         if (!commandQueued.compareAndSet(false, true)) return;
+        pendingOps.incrementAndGet();
         processing = true;
         final String cmd = command.trim();
         try {
@@ -496,12 +513,46 @@ public class VisionService extends Service implements VisionHost {
                     speech.speak("Something went wrong with that command.");
                 } finally {
                     commandQueued.set(false);
-                    processing = false;
+                    processing = pendingOps.decrementAndGet() > 0;
                 }
             });
         } catch (Throwable t) {
             commandQueued.set(false);
-            processing = false;
+            processing = pendingOps.decrementAndGet() > 0;
+        }
+    }
+
+    /** Runs a delayed task (or a reminder) once its due time arrives. */
+    private void onScheduledTaskDue(String cmd) {
+        if (cmd == null) return;
+        final String command = cmd.trim();
+        if (command.isEmpty() || stopping) return;
+        if (!running) return;
+        if (command.startsWith("__remind__:")) {
+            String text = command.substring("__remind__:".length()).trim();
+            if (!text.isEmpty()) {
+                prefs.setLastHeard(System.currentTimeMillis());
+                speech.speak("Reminder: " + text);
+            }
+            return;
+        }
+        pendingOps.incrementAndGet();
+        processing = true;
+        try {
+            commandExecutor.execute(() -> {
+                try {
+                    processor.process(command);
+                } catch (Throwable t) {
+                    Log.e(TAG, "Scheduled command error", t);
+                    prefs.setLastError("Scheduled command error: "
+                            + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+                } finally {
+                    processing = pendingOps.decrementAndGet() > 0;
+                    mainHandler.post(this::updateNotification);
+                }
+            });
+        } catch (Throwable t) {
+            processing = pendingOps.decrementAndGet() > 0;
         }
     }
 
@@ -522,6 +573,15 @@ public class VisionService extends Service implements VisionHost {
         mainHandler.post(() -> stopByUser("Stopping Vision. Goodbye."));
     }
 
+    @Override
+    public long scheduleTask(String command, long delayMs) {
+        if (!running || stopping || scheduler == null) return -1L;
+        if (command == null || command.trim().isEmpty()) return -1L;
+        long due = scheduler.schedule(command.trim(), delayMs);
+        if (due > 0L) mainHandler.post(this::updateNotification);
+        return due;
+    }
+
     private void stopByUser(String message) {
         if (stopping) return;
         stopping = true;
@@ -529,6 +589,7 @@ public class VisionService extends Service implements VisionHost {
         awake = false;
         prefs.setRunning(false);
         prefs.setSleeping(true);
+        try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         processor.clearPending();
         speech.speak(message);
         mainHandler.postDelayed(() -> {
@@ -544,6 +605,7 @@ public class VisionService extends Service implements VisionHost {
         awake = false;
         prefs.setRunning(false);
         prefs.setSleeping(true);
+        try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         processor.clearPending();
         speech.speak("Twenty four hours complete. Stopping Vision.");
         mainHandler.postDelayed(() -> {
@@ -556,6 +618,7 @@ public class VisionService extends Service implements VisionHost {
         stopping = true;
         running = false;
         awake = false;
+        try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         try {
             prefs.setRunning(false);
             prefs.setSleeping(true);

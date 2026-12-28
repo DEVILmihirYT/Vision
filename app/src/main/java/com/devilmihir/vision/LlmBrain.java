@@ -19,24 +19,28 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Optional cloud brain. Speaks to any OpenAI-compatible chat-completions endpoint.
+ * Cloud brain: Colab GPT-OSS 20B core + optional direct fallback.
  *
- * Two ways to connect (both optional, both stored only on this phone):
- *  1) A discovery JSON URL published by the Vision Colab notebook. Vision reads
- *     the tunnel URL + API key from it, caches them briefly and automatically
- *     re-reads the JSON when the notebook restarts or the request fails.
- *  2) A direct endpoint + key (default: Google Gemini OpenAI-compatible API)
- *     which also acts as the fallback when the Colab brain is offline.
+ * 1) Primary: the Discovery JSON URL published by the Vision Colab notebook.
+ *    Vision reads the tunnel URL + API key, caches them briefly, re-reads the
+ *    JSON when stale/failing, and uses the Colab GPT-OSS 20B model as the core
+ *    brain (streaming replies start speaking within about a second).
+ * 2) Fallback: any OpenAI-compatible endpoint (default Google Gemini) entered
+ *    by the user, used only if Colab is unreachable.
+ *
+ * The brain also has internet/browser tools: web_search and browse_page call
+ * the Colab /browse endpoint backed by the Obscura headless browser, with a
+ * direct DuckDuckGo + HTTPS fallback if Colab is offline.
  *
  * Vision never sends commands containing passwords, OTPs, PINs or banking
- * details to any brain; those are refused or handled locally by CommandProcessor.
+ * details to any brain; those are refused or handled locally.
  */
 public final class LlmBrain {
     private static final String TAG = "VisionLlm";
-    private static final int MAX_ROUNDS = 2;
+    private static final int MAX_ROUNDS = 4;
     private static final long DISCOVERY_FRESH_MS = 3 * 60 * 1000L;
-    private static final long DISCOVERY_RETRY_GAP_MS = 8000L;
-    private static final long COLAB_BACKOFF_MS = 45000L;
+    private static final long DISCOVERY_RETRY_GAP_MS = 6000L;
+    private static final long COLAB_BACKOFF_MS = 20000L;
     private static volatile long lastDiscoveryAttemptMs = 0L;
     private static volatile long lastColabFailureMs = 0L;
 
@@ -54,6 +58,10 @@ public final class LlmBrain {
 
     public boolean isConfigured() {
         return prefs.hasUsableLlm();
+    }
+
+    private interface PartialSayCallback {
+        void onPartialSay(String say);
     }
 
     private static final class Endpoint {
@@ -86,7 +94,7 @@ public final class LlmBrain {
 
     private static final class Outcome {
         final String content;
-        final int errorCode;       // 0 = network/unreachable, >0 = last HTTP status
+        final int errorCode;
         final boolean colabConfigured;
         final boolean directConfigured;
 
@@ -99,29 +107,30 @@ public final class LlmBrain {
     }
 
     private static final String SYSTEM_PROMPT =
-            "You are Vision, a fast Android phone-control agent. The user speaks Hinglish or English; "
-            + "commands arrive as speech-to-text, lowercase and possibly imperfect. "
-            + "Reply with ONLY one JSON object and NO markdown, of the form "
-            + "{\"say\":\"short spoken reply\",\"actions\":[{\"type\":\"...\"}]}.\n"
-            + "Allowed actions:\n"
-            + "{\"type\":\"open_app\",\"app\":\"youtube\"}\n"
-            + "{\"type\":\"tap_text\",\"text\":\"Search\"}\n"
-            + "{\"type\":\"type_text\",\"text\":\"hello world\"}\n"
-            + "{\"type\":\"scroll\",\"direction\":\"down\"} (up, down, left, right)\n"
-            + "{\"type\":\"back\"} {\"type\":\"home\"} {\"type\":\"recents\"} "
-            + "{\"type\":\"notifications\"} {\"type\":\"quick_settings\"}\n"
-            + "{\"type\":\"launch_url\",\"url\":\"https://...\"}\n"
-            + "{\"type\":\"search\",\"query\":\"...\"}\n"
-            + "{\"type\":\"navigate\",\"place\":\"...\"}\n"
-            + "{\"type\":\"wait\",\"ms\":800}\n"
-            + "{\"type\":\"read_screen\"}\n"
-            + "{\"type\":\"sleep\"} {\"type\":\"stop\"}\n"
-            + "Use at most 6 actions. If you need to see the updated screen before answering or "
-            + "continuing, put {\"type\":\"read_screen\"} as the last action; you will be called "
-            + "again with the new screen. Prefer acting directly. Never ask the user to do "
-            + "something manually unless it is impossible for you. Never handle passwords, OTPs, "
-            + "PINs, banking or payments; refuse those with empty actions. Keep \"say\" under "
-            + "14 words in simple English. No text outside the JSON object.";
+            "You are Vision, a fast Android voice assistant and answer engine. User speaks Hinglish or English; "
+            + "speech-to-text is lowercase and imperfect. Reply with ONLY one JSON object, no markdown: "
+            + "{\"say\":\"short natural spoken reply\",\"actions\":[{\"type\":\"...\"}]}.\n"
+            + "You can answer any question using your knowledge and the internet. For current events, news, "
+            + "facts you are unsure about, or when asked to search/check online, use web_search first; "
+            + "you will be called again with results. Use browse_page to open a URL with the Obscura browser "
+            + "and read its content (you will get the text in the next call).\n"
+            + "Actions:\n"
+            + "{\"type\":\"open_app\",\"app\":\"youtube\"} {\"type\":\"tap_text\",\"text\":\"Search\"} "
+            + "{\"type\":\"type_text\",\"text\":\"...\"} {\"type\":\"scroll\",\"direction\":\"down\"} "
+            + "{\"type\":\"back\"} {\"type\":\"home\"} {\"type\":\"recents\"} {\"type\":\"notifications\"} "
+            + "{\"type\":\"quick_settings\"}\n"
+            + "{\"type\":\"launch_url\",\"url\":\"https://...\"} {\"type\":\"search\",\"query\":\"...\"} "
+            + "{\"type\":\"navigate\",\"place\":\"...\"} {\"type\":\"take_photo\",\"front\":false}\n"
+            + "{\"type\":\"web_search\",\"query\":\"...\"} {\"type\":\"browse_page\",\"url\":\"https://...\"}\n"
+            + "{\"type\":\"schedule\",\"seconds\":10,\"command\":\"take a photo\"} "
+            + "{\"type\":\"remind\",\"seconds\":60,\"text\":\"drink water\"}\n"
+            + "{\"type\":\"wait\",\"ms\":800} {\"type\":\"read_screen\"} {\"type\":\"sleep\"} {\"type\":\"stop\"}\n"
+            + "Rules: Prefer acting directly. Put read_screen last if you need to see the updated screen. "
+            + "For delayed/long tasks use schedule (up to 24h). Keep say under 22 words unless the user asked "
+            + "for an explanation; answer questions directly and helpfully. Reply in the user's language: for "
+            + "Hindi/Hinglish write Hindi words in Devanagari script (for natural Hindi speech) and keep English "
+            + "names/tech words in Latin. Never handle passwords, OTPs, PINs, banking, payments or card details; "
+            + "refuse those with empty actions.";
 
     /** Blocking; call from the command worker thread. Speaks the final reply. */
     public void handle(String command) {
@@ -155,6 +164,8 @@ public final class LlmBrain {
         String screen = readScreenText();
         String resultsSummary = "";
         String lastSay = "";
+        boolean lastSaySpoken = false;
+        boolean anythingSpoken = false;
         boolean succeeded = false;
 
         for (int round = 0; round < MAX_ROUNDS; round++) {
@@ -163,23 +174,26 @@ public final class LlmBrain {
                 userMsg = "User command: \"" + command + "\"\n\nCurrent screen text:\n"
                         + (screen.isEmpty() ? "(empty or unavailable)" : screen);
             } else {
-                userMsg = "User command: \"" + command + "\"\n\nActions already done:\n"
+                userMsg = "User command: \"" + command + "\"\n\nActions / tool results so far:\n"
                         + resultsSummary + "\n\nUpdated screen text:\n"
                         + (screen.isEmpty() ? "(empty or unavailable)" : screen)
                         + "\n\nGive the next JSON (say + remaining actions; actions empty if done).";
             }
 
-            Outcome outcome = completeWithFailover(chain, userMsg);
+            SpeechStreamer streamer = new SpeechStreamer(speech);
+            Outcome outcome = completeWithFailover(chain, userMsg, streamer::onPartialSay);
             if (outcome.content == null) {
-                if (outcome.errorCode == 401 || outcome.errorCode == 403) {
-                    speech.speak("The brain key was rejected. Check the API key or Colab discovery in Vision settings.");
-                } else if (outcome.errorCode == 429) {
-                    speech.speak("The free brain limit was reached. Try again in a little while.");
-                } else if (outcome.colabConfigured && !outcome.directConfigured) {
-                    speech.speak("The Colab brain is offline and no fallback key is set. "
-                            + "Restart the notebook, or add a free Gemini key in Vision settings.");
-                } else {
-                    speech.speak("I couldn't reach the brain. Check internet or Vision settings.");
+                if (!streamer.hasSpoken()) {
+                    if (outcome.errorCode == 401 || outcome.errorCode == 403) {
+                        speech.speak("The brain key was rejected. Check the API key or Colab discovery in Vision settings.");
+                    } else if (outcome.errorCode == 429) {
+                        speech.speak("The free brain limit was reached. Try again in a little while.");
+                    } else if (outcome.colabConfigured && !outcome.directConfigured) {
+                        speech.speak("The Colab brain is offline and no fallback key is set. "
+                                + "Restart the notebook, or add a free Gemini key in Vision settings.");
+                    } else {
+                        speech.speak("I couldn't reach the brain. Check internet or Vision settings.");
+                    }
                 }
                 return;
             }
@@ -188,25 +202,29 @@ public final class LlmBrain {
             JSONObject parsed = extractJson(content);
             if (parsed == null) {
                 String fallback = content == null ? "" : content.replaceAll("[`*#]", " ").trim();
-                if (fallback.length() > 300) fallback = fallback.substring(0, 300);
-                if (!fallback.isEmpty()) {
-                    speech.speak(fallback);
-                } else {
-                    speech.speak("The brain gave an empty answer.");
-                }
+                if (fallback.length() > 420) fallback = fallback.substring(0, 420);
+                streamer.finish(fallback);
+                if (!streamer.hasSpoken() && !fallback.isEmpty()) speech.speak(fallback);
                 return;
             }
 
             String say = parsed.optString("say", "").trim();
-            if (!say.isEmpty()) lastSay = say;
+            streamer.finish(say);
+            boolean roundSpoken = streamer.hasSpoken();
+            if (roundSpoken) anythingSpoken = true;
+            if (!say.isEmpty()) {
+                lastSay = say;
+                lastSaySpoken = roundSpoken;
+            }
 
             JSONArray actions = parsed.optJSONArray("actions");
             boolean needsScreen = false;
+            boolean needsContext = false;
             boolean stopNow = false;
             StringBuilder results = new StringBuilder();
 
             if (actions != null) {
-                int limit = Math.min(actions.length(), 6);
+                int limit = Math.min(actions.length(), 8);
                 for (int i = 0; i < limit && !stopNow; i++) {
                     JSONObject a = actions.optJSONObject(i);
                     if (a == null) continue;
@@ -273,6 +291,40 @@ public final class LlmBrain {
                             sleepQuiet(300);
                             break;
                         }
+                        case "take_photo": {
+                            boolean front = a.optBoolean("front", false);
+                            result = PhoneActions.takePhoto(ctx, front).message;
+                            needsScreen = true;
+                            break;
+                        }
+                        case "web_search": {
+                            String q = a.optString("query", a.optString("q", ""));
+                            result = "WEB SEARCH RESULTS for \"" + q + "\":\n" + WebTools.search(prefs, q);
+                            needsContext = true;
+                            break;
+                        }
+                        case "browse_page": {
+                            String u = a.optString("url", "");
+                            result = "PAGE CONTENT from " + u + ":\n" + WebTools.fetchPage(prefs, u);
+                            needsContext = true;
+                            break;
+                        }
+                        case "schedule": {
+                            long seconds = a.optLong("seconds", a.optLong("delay_seconds", 0));
+                            String c = a.optString("command", "");
+                            long due = host.scheduleTask(c, seconds * 1000L);
+                            result = due > 0 ? ("Scheduled after " + seconds + " seconds: " + c)
+                                    : "Could not schedule (session off or delay beyond 24h).";
+                            break;
+                        }
+                        case "remind": {
+                            long seconds = a.optLong("seconds", a.optLong("delay_seconds", 0));
+                            String t = a.optString("text", "");
+                            long due = host.scheduleTask("__remind__:" + t, seconds * 1000L);
+                            result = due > 0 ? ("Reminder set for " + seconds + " seconds from now.")
+                                    : "Could not schedule the reminder (session off or delay beyond 24h).";
+                            break;
+                        }
                         case "wait": {
                             long ms = Math.max(0, Math.min(3000, a.optLong("ms", 500)));
                             sleepQuiet(ms);
@@ -299,28 +351,105 @@ public final class LlmBrain {
                         default:
                             result = "Unknown action " + type + ".";
                     }
-                    if (!result.isEmpty()) {
-                        if (results.length() > 0) results.append(' ');
+                    if (result != null && !result.isEmpty()) {
+                        if (results.length() > 0) results.append('\n');
                         results.append(result);
                     }
-                    if (needsScreen) break;
+                    if (needsScreen && !needsContext) break;
+                    if (needsContext) break;
                 }
             }
 
             resultsSummary = results.toString();
             succeeded = true;
             if (stopNow) break;
-            if (needsScreen && round < MAX_ROUNDS - 1) {
-                sleepQuiet(380);
-                screen = readScreenText();
+            if ((needsScreen || needsContext) && round < MAX_ROUNDS - 1) {
+                if (needsScreen) {
+                    sleepQuiet(400);
+                    screen = readScreenText();
+                }
                 continue;
             }
             break;
         }
 
         if (!succeeded) return;
-        if (lastSay.isEmpty()) lastSay = "Done.";
-        speech.speak(lastSay);
+        if (lastSay.isEmpty()) {
+            if (!anythingSpoken && !lastSaySpoken) speech.speak("Done.");
+            return;
+        }
+        if (!lastSaySpoken) speech.speak(lastSay);
+    }
+
+    /** Streams the "say" field into TTS as it arrives, without repeating at the end. */
+    private static final class SpeechStreamer {
+        private final SpeechOutput speech;
+        private String spokenPrefix = "";
+        private boolean any = false;
+
+        SpeechStreamer(SpeechOutput speech) {
+            this.speech = speech;
+        }
+
+        void onPartialSay(String partial) {
+            if (partial == null || partial.isEmpty()) return;
+            if (!spokenPrefix.isEmpty() && !partial.startsWith(spokenPrefix)) {
+                // Partial decode mismatch; wait for the final JSON say instead.
+                return;
+            }
+            if (partial.length() <= spokenPrefix.length()) return;
+            int cut = findCut(partial, spokenPrefix.length());
+            if (cut > spokenPrefix.length()) {
+                String piece = partial.substring(spokenPrefix.length(), cut).trim();
+                if (!piece.isEmpty()) {
+                    speech.append(piece);
+                    any = true;
+                }
+                spokenPrefix = partial.substring(0, cut);
+            }
+        }
+
+        private static int findCut(String s, int from) {
+            for (int i = from; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '.' || c == '!' || c == '?' || c == '\u0964' || c == '\n') {
+                    int end = i + 1;
+                    while (end < s.length() && (s.charAt(end) == ' ' || s.charAt(end) == '"')) end++;
+                    return end;
+                }
+            }
+            if (from == 0) {
+                // Start speaking the first few words quickly, then wait for a sentence end.
+                String window = s.length() > 28 ? s.substring(0, 28) : s;
+                int sp = window.lastIndexOf(' ');
+                if (sp >= 8) return sp + 1;
+            }
+            return from;
+        }
+
+        void finish(String finalSay) {
+            String f = finalSay == null ? "" : finalSay.trim();
+            if (spokenPrefix.trim().isEmpty()) {
+                if (!f.isEmpty()) {
+                    speech.speak(f);
+                    any = true;
+                }
+                return;
+            }
+            String spokenTrim = spokenPrefix.trim();
+            if (!f.isEmpty() && f.startsWith(spokenTrim)) {
+                String rem = f.substring(spokenTrim.length()).trim();
+                if (!rem.isEmpty()) {
+                    speech.append(rem);
+                    any = true;
+                }
+            }
+            // If the final say differs from what was already spoken, don't repeat it.
+        }
+
+        boolean hasSpoken() {
+            return any;
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -364,8 +493,6 @@ public final class LlmBrain {
         List<Endpoint> chain = new ArrayList<>();
         boolean colabCoolingDown = System.currentTimeMillis() - lastColabFailureMs < COLAB_BACKOFF_MS;
         if (colab != null && direct != null && colabCoolingDown) {
-            // Colab just failed: try the fallback first so commands stay snappy,
-            // then Colab only if the fallback also fails.
             chain.add(direct);
             chain.add(colab);
         } else {
@@ -389,13 +516,13 @@ public final class LlmBrain {
         }
     }
 
-    private Outcome completeWithFailover(List<Endpoint> chain, String userMsg) {
+    private Outcome completeWithFailover(List<Endpoint> chain, String userMsg, PartialSayCallback cb) {
         int lastCode = 0;
         int i = 0;
         while (i < chain.size()) {
             Endpoint ep = chain.get(i);
             try {
-                String content = requestCompletion(ep, userMsg);
+                String content = requestCompletion(ep, userMsg, cb);
                 if (ep.colab) lastColabFailureMs = 0L;
                 return new Outcome(content, 0, !prefs.getDiscoveryUrl().isEmpty(),
                         !prefs.getLlmKey().isEmpty());
@@ -409,14 +536,12 @@ public final class LlmBrain {
             }
             if (ep.colab) {
                 lastColabFailureMs = System.currentTimeMillis();
-                // The tunnel URL/key may have changed after a notebook restart:
-                // re-read discovery once and retry only if we got a new endpoint.
                 refreshDiscovery(true);
                 Endpoint fresh = colabEndpointFromPrefs();
                 if (fresh != null && (!fresh.url.equals(ep.url)
                         || !fresh.key.equals(ep.key) || !fresh.model.equals(ep.model))) {
                     try {
-                        String content = requestCompletion(fresh, userMsg);
+                        String content = requestCompletion(fresh, userMsg, cb);
                         lastColabFailureMs = 0L;
                         chain.set(i, fresh);
                         return new Outcome(content, 0, true, !prefs.getLlmKey().isEmpty());
@@ -429,7 +554,6 @@ public final class LlmBrain {
                     }
                     lastColabFailureMs = System.currentTimeMillis();
                 }
-                // Drop the dead Colab endpoint so later rounds go straight to fallback.
                 chain.remove(i);
                 continue;
             }
@@ -448,7 +572,7 @@ public final class LlmBrain {
             conn.setReadTimeout(4000);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "Vision/1.1");
+            conn.setRequestProperty("User-Agent", "Vision/1.2");
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 InputStream es = conn.getErrorStream();
@@ -497,7 +621,7 @@ public final class LlmBrain {
             return "Colab runtime status: " + d.status + " (not ready yet). Restart the notebook with Run all.";
         }
         prefs.saveDiscovered(d.url, d.key, d.model, "ready");
-        return "Colab brain READY • model " + d.model + " • endpoint refresh saved on this phone.";
+        return "Colab core READY • model " + d.model + " • endpoint refresh saved on this phone.";
     }
 
     private String global(int action) {
@@ -517,7 +641,7 @@ public final class LlmBrain {
             if (acc == null) return "";
             String s = acc.getScreenText();
             if (s == null) return "";
-            if (s.length() > 3000) s = s.substring(0, 3000);
+            if (s.length() > 2500) s = s.substring(0, 2500);
             return s;
         } catch (Throwable t) {
             return "";
@@ -530,21 +654,24 @@ public final class LlmBrain {
 
     private static final class HttpStatusException extends Exception {
         final int code;
+
         HttpStatusException(int code) {
             super("HTTP " + code);
             this.code = code;
         }
     }
 
-    private String requestCompletion(Endpoint ep, String userMsg) throws Exception {
+    private String requestCompletion(Endpoint ep, String userMsg, PartialSayCallback cb) throws Exception {
         URL url = new URL(ep.url);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         // Short timeouts keep Vision snappy: a dead Colab tunnel fails over quickly.
-        conn.setConnectTimeout(ep.colab ? 3500 : 7000);
-        conn.setReadTimeout(ep.colab ? 18000 : 25000);
+        conn.setConnectTimeout(ep.colab ? 2500 : 6000);
+        conn.setReadTimeout(ep.colab ? 16000 : 22000);
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         conn.setRequestProperty("Authorization", "Bearer " + ep.key);
+        conn.setRequestProperty("Accept", "text/event-stream, application/json");
+        conn.setRequestProperty("User-Agent", "Vision/1.2");
         conn.setRequestProperty("Connection", "keep-alive");
         conn.setDoOutput(true);
 
@@ -561,8 +688,9 @@ public final class LlmBrain {
         JSONObject body = new JSONObject();
         body.put("model", ep.model);
         body.put("messages", messages);
-        body.put("temperature", 0.2);
-        body.put("max_tokens", 450);
+        body.put("temperature", 0.15);
+        body.put("max_tokens", 360);
+        body.put("stream", true);
         if (ep.colab || ep.model.toLowerCase(Locale.ROOT).contains("gpt-oss")) {
             // Low reasoning effort keeps GPT-OSS replies fast for voice commands.
             try { body.put("reasoning_effort", "low"); } catch (Throwable ignored) {}
@@ -574,16 +702,37 @@ public final class LlmBrain {
         }
 
         int code = conn.getResponseCode();
-        InputStream stream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
-        String response = readStream(stream);
-        conn.disconnect();
-
         if (code < 200 || code >= 300) {
+            String response = "";
+            try { response = readStream(conn.getErrorStream()); } catch (Throwable ignored) {}
+            conn.disconnect();
             String shortResp = response == null ? "" : response.substring(0, Math.min(160, response.length()));
             Log.w(TAG, "HTTP " + code + ": " + shortResp.replaceAll("\\s+", " "));
             throw new HttpStatusException(code);
         }
 
+        String ctype = conn.getContentType();
+        boolean isSse = ctype != null && ctype.toLowerCase(Locale.ROOT).contains("text/event-stream");
+        String content;
+        if (isSse) {
+            content = readSse(conn.getInputStream(), cb);
+            conn.disconnect();
+        } else {
+            // Endpoint ignored stream=true and returned a normal JSON body.
+            String response = readStream(conn.getInputStream());
+            conn.disconnect();
+            content = extractMessageContent(response);
+            if (content != null && !content.isEmpty()) {
+                String partial = extractPartialSay(content);
+                if (partial != null && cb != null) cb.onPartialSay(partial);
+            }
+        }
+        if (content == null) content = "";
+        if (content.trim().isEmpty()) throw new Exception("Empty answer");
+        return content;
+    }
+
+    private static String extractMessageContent(String response) throws Exception {
         JSONObject root = new JSONObject(response);
         JSONArray choices = root.optJSONArray("choices");
         if (choices == null || choices.length() == 0) throw new Exception("No choices");
@@ -598,6 +747,103 @@ public final class LlmBrain {
             if (alt != null && !alt.trim().isEmpty()) content = alt;
         }
         return content;
+    }
+
+    /** Reads OpenAI-style SSE chunks (stream=true) and reports partial "say" text as it grows. */
+    private static String readSse(InputStream in, PartialSayCallback cb) throws Exception {
+        if (in == null) return "";
+        StringBuilder content = new StringBuilder();
+        String lastPartial = null;
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (!line.startsWith("data:")) continue;
+                String data = line.substring(5).trim();
+                if (data.isEmpty()) continue;
+                if ("[DONE]".equals(data)) break;
+                try {
+                    JSONObject chunk = new JSONObject(data);
+                    JSONArray choices = chunk.optJSONArray("choices");
+                    if (choices == null || choices.length() == 0) continue;
+                    JSONObject ch = choices.optJSONObject(0);
+                    if (ch == null) continue;
+                    JSONObject delta = ch.optJSONObject("delta");
+                    String piece = null;
+                    if (delta != null) {
+                        piece = delta.optString("content", "");
+                        if (piece.isEmpty()) {
+                            JSONObject msg = delta.optJSONObject("message");
+                            if (msg != null) piece = msg.optString("content", "");
+                        }
+                    }
+                    if (piece == null || piece.isEmpty()) {
+                        JSONObject msg = ch.optJSONObject("message");
+                        if (msg != null) piece = msg.optString("content", "");
+                    }
+                    if (piece != null && !piece.isEmpty()) {
+                        content.append(piece);
+                        if (content.length() > 200000) break;
+                        if (cb != null) {
+                            String partial = extractPartialSay(content.toString());
+                            if (partial != null && !partial.isEmpty() && !partial.equals(lastPartial)) {
+                                lastPartial = partial;
+                                cb.onPartialSay(partial);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Skip keepalive / malformed chunks.
+                }
+            }
+        }
+        return content.toString();
+    }
+
+    /** Extracts and unescapes the "say" string value from possibly incomplete JSON. */
+    private static String extractPartialSay(String content) {
+        if (content == null) return null;
+        int k = content.indexOf("\"say\"");
+        if (k < 0) return null;
+        int colon = content.indexOf(':', k + 5);
+        if (colon < 0) return null;
+        int q = colon + 1;
+        while (q < content.length() && Character.isWhitespace(content.charAt(q))) q++;
+        if (q >= content.length() || content.charAt(q) != '"') return null;
+        q++;
+        StringBuilder sb = new StringBuilder();
+        for (int i = q; i < content.length(); i++) {
+            char c = content.charAt(i);
+            if (c == '"') break;
+            if (c == '\\') {
+                if (i + 1 >= content.length()) break;
+                char e = content.charAt(++i);
+                switch (e) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'u': {
+                        if (i + 4 >= content.length()) return sb.toString();
+                        String hex = content.substring(i + 1, i + 5);
+                        try {
+                            sb.append((char) Integer.parseInt(hex, 16));
+                            i += 4;
+                        } catch (Throwable t) {
+                            return sb.toString();
+                        }
+                        break;
+                    }
+                    default: sb.append(e); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String readStream(InputStream in) throws Exception {

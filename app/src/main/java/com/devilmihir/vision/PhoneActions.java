@@ -4,39 +4,59 @@ import android.Manifest;
 import android.accessibilityservice.AccessibilityService;
 import android.app.PendingIntent;
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.database.Cursor;
+import android.graphics.ImageFormat;
+import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.StreamConfigurationMap;
 import android.location.LocationManager;
 import android.media.AudioManager;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.provider.ContactsContract;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.telephony.SmsManager;
+import android.util.Size;
 import android.view.KeyEvent;
+import android.view.Surface;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Concrete phone actions used by the command processor and the optional LLM agent.
@@ -383,6 +403,256 @@ public final class PhoneActions {
             return Result.fail("Camera permission is missing. Grant extra permissions in Vision.");
         } catch (Throwable t) {
             return Result.fail("Couldn't toggle the flashlight.");
+        }
+    }
+
+    /**
+     * Captures a JPEG photo from the background (front or back camera) and
+     * saves it into Pictures/Vision using MediaStore. Runs synchronously; call
+     * from a worker thread. Needs CAMERA permission and the session's camera
+     * foreground-service type.
+     */
+    public static Result takePhoto(Context ctx, boolean front) {
+        if (ctx.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return Result.fail("Camera permission is missing. Open Vision and tap "
+                    + "Grant Contacts / SMS / Call / Camera, then try again.");
+        }
+        CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+        if (cm == null) return Result.fail("Camera service is unavailable.");
+
+        String cameraId = null;
+        CameraCharacteristics chars = null;
+        try {
+            int want = front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
+            String[] ids = cm.getCameraIdList();
+            for (String id : ids) {
+                CameraCharacteristics c = cm.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                if (facing != null && facing == want) {
+                    cameraId = id;
+                    chars = c;
+                    break;
+                }
+            }
+            if (cameraId == null && ids.length > 0) {
+                cameraId = ids[0];
+                chars = cm.getCameraCharacteristics(cameraId);
+            }
+        } catch (Throwable t) {
+            return Result.fail("Couldn't access the camera on this phone.");
+        }
+        if (cameraId == null || chars == null) return Result.fail("No camera was found on this phone.");
+
+        Size size = chooseJpegSize(chars);
+        if (size == null) return Result.fail("The camera has no usable photo size.");
+
+        HandlerThread ht = new HandlerThread("VisionCamera");
+        ht.start();
+        Handler cameraHandler = new Handler(ht.getLooper());
+        ImageReader reader = null;
+        CameraDevice device = null;
+        CameraCaptureSession session = null;
+        try {
+            reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), ImageFormat.JPEG, 2);
+            final CountDownLatch captureLatch = new CountDownLatch(1);
+            final AtomicReference<byte[]> jpegRef = new AtomicReference<>();
+            final AtomicReference<String> captureErr = new AtomicReference<>("");
+            reader.setOnImageAvailableListener(r -> {
+                Image img = null;
+                try {
+                    img = r.acquireLatestImage();
+                    if (img != null && img.getPlanes() != null && img.getPlanes().length > 0) {
+                        ByteBuffer buf = img.getPlanes()[0].getBuffer();
+                        byte[] bytes = new byte[buf.remaining()];
+                        buf.get(bytes);
+                        jpegRef.set(bytes);
+                    }
+                } catch (Throwable t) {
+                    captureErr.set("camera read failed");
+                } finally {
+                    if (img != null) {
+                        try { img.close(); } catch (Throwable ignored) {}
+                    }
+                    captureLatch.countDown();
+                }
+            }, cameraHandler);
+
+            final CountDownLatch openLatch = new CountDownLatch(1);
+            final AtomicReference<CameraDevice> deviceRef = new AtomicReference<>();
+            final AtomicReference<String> openErr = new AtomicReference<>("");
+            try {
+                cm.openCamera(cameraId, new CameraDevice.StateCallback() {
+                    @Override public void onOpened(CameraDevice camera) {
+                        deviceRef.set(camera);
+                        openLatch.countDown();
+                    }
+
+                    @Override public void onDisconnected(CameraDevice camera) {
+                        try { camera.close(); } catch (Throwable ignored) {}
+                        openErr.set("camera disconnected");
+                        openLatch.countDown();
+                    }
+
+                    @Override public void onError(CameraDevice camera, int error) {
+                        try { camera.close(); } catch (Throwable ignored) {}
+                        openErr.set("camera error " + error);
+                        openLatch.countDown();
+                    }
+                }, cameraHandler);
+            } catch (SecurityException se) {
+                return Result.fail("Camera permission is missing. Open Vision and grant Camera.");
+            }
+            if (!openLatch.await(6, TimeUnit.SECONDS)) {
+                return Result.fail("The camera took too long to open.");
+            }
+            device = deviceRef.get();
+            if (device == null) {
+                String e = openErr.get();
+                return Result.fail("Couldn't open the camera" + (e.isEmpty() ? "." : ": " + e + "."));
+            }
+
+            final CountDownLatch sessionLatch = new CountDownLatch(1);
+            final AtomicReference<CameraCaptureSession> sessionRef = new AtomicReference<>();
+            final AtomicReference<String> sessionErr = new AtomicReference<>("");
+            final Surface surface = reader.getSurface();
+            device.createCaptureSession(Collections.singletonList(surface),
+                    new CameraCaptureSession.StateCallback() {
+                        @Override public void onConfigured(CameraCaptureSession s) {
+                            sessionRef.set(s);
+                            sessionLatch.countDown();
+                        }
+
+                        @Override public void onConfigureFailed(CameraCaptureSession s) {
+                            sessionErr.set("camera session failed");
+                            sessionLatch.countDown();
+                        }
+                    }, cameraHandler);
+            if (!sessionLatch.await(6, TimeUnit.SECONDS)) {
+                return Result.fail("The camera took too long to configure.");
+            }
+            session = sessionRef.get();
+            if (session == null) {
+                String e = sessionErr.get();
+                return Result.fail("Couldn't start the camera" + (e.isEmpty() ? "." : ": " + e + "."));
+            }
+
+            CaptureRequest.Builder req = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            req.addTarget(surface);
+            req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+            try {
+                req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            } catch (Throwable ignored) {}
+            Integer sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            req.set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation == null ? 0 : sensorOrientation);
+            // Give auto-exposure a moment to settle while the camera is open in the background.
+            try { Thread.sleep(550L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            session.capture(req.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r,
+                                                       android.hardware.camera2.CaptureFailure failure) {
+                    captureErr.set("capture failed");
+                    captureLatch.countDown();
+                }
+            }, cameraHandler);
+
+            if (!captureLatch.await(10, TimeUnit.SECONDS)) {
+                return Result.fail("The photo capture timed out. Try again.");
+            }
+            byte[] jpeg = jpegRef.get();
+            if (jpeg == null || jpeg.length < 1000) {
+                String e = captureErr.get();
+                return Result.fail("Couldn't capture a photo" + (e.isEmpty() ? "." : ": " + e + "."));
+            }
+            String saved = savePhotoToPictures(ctx, jpeg);
+            if (saved == null) return Result.fail("Photo captured, but saving it failed.");
+            return Result.ok((front ? "Selfie" : "Photo") + " captured and saved in Pictures/Vision.");
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            return Result.fail("Couldn't take a photo: " + msg);
+        } finally {
+            if (session != null) {
+                try { session.close(); } catch (Throwable ignored) {}
+            }
+            if (device != null) {
+                try { device.close(); } catch (Throwable ignored) {}
+            }
+            if (reader != null) {
+                try { reader.close(); } catch (Throwable ignored) {}
+            }
+            try { ht.quitSafely(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static Size chooseJpegSize(CameraCharacteristics chars) {
+        try {
+            StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) return null;
+            Size[] sizes = map.getOutputSizes(ImageFormat.JPEG);
+            if (sizes == null || sizes.length == 0) return null;
+            Size best = null;
+            long bestArea = -1L;
+            Size smallest = null;
+            long smallestArea = Long.MAX_VALUE;
+            for (Size s : sizes) {
+                if (s == null) continue;
+                long area = (long) s.getWidth() * s.getHeight();
+                if (area < smallestArea) {
+                    smallestArea = area;
+                    smallest = s;
+                }
+                // Good quality yet light enough to capture/save quickly in the background.
+                if (area <= 2_600_000L && area > bestArea) {
+                    bestArea = area;
+                    best = s;
+                }
+            }
+            return best != null ? best : smallest;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String savePhotoToPictures(Context ctx, byte[] jpeg) {
+        String name = "Vision_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
+        if (Build.VERSION.SDK_INT >= 29) {
+            Uri uri = null;
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/Vision");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                uri = ctx.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return null;
+                try (OutputStream out = ctx.getContentResolver().openOutputStream(uri)) {
+                    if (out == null) return null;
+                    out.write(jpeg);
+                    out.flush();
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                ctx.getContentResolver().update(uri, done, null, null);
+                return name;
+            } catch (Throwable t) {
+                if (uri != null) {
+                    try { ctx.getContentResolver().delete(uri, null, null); } catch (Throwable ignored) {}
+                }
+                return null;
+            }
+        }
+        try {
+            File dir = new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_PICTURES), "Vision");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File file = new File(dir, name);
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(jpeg);
+            }
+            MediaScannerConnection.scanFile(ctx.getApplicationContext(),
+                    new String[]{file.getAbsolutePath()}, new String[]{"image/jpeg"}, null);
+            return file.getAbsolutePath();
+        } catch (Throwable t) {
+            return null;
         }
     }
 

@@ -5,14 +5,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Wake-word helpers. The primary phrase is "hey vision".
- * Vosk sometimes spells it slightly differently ("hey visual", "hey wishing"),
- * and it may drop the "hey" — we accept those variants, but the speaker check
- * still has to pass before Vision wakes up.
+ * Wake-word helpers. The wake word is simply "Vision" (no "hey" needed).
+ * Vosk sometimes spells it slightly differently ("visual", "wishing",
+ * "divisions"), so those variants are accepted too, but the enrolled-speaker
+ * check still has to pass before Vision wakes up.
  */
 public final class Wake {
     public static final Pattern WAKE_ANYWHERE = Pattern.compile(
-            "(?i)(?:\\b(?:hey|hay|hi|ok|okay)\\s+(?:vision|visual|wishing|divisions?)\\b|\\bvision\\b)");
+            "(?i)(?:\\b(?:hey|hay|hi|ok|okay)\\s+)?(?:\\bvision\\b|\\bvisual\\b|\\bwishing\\b|\\bdivisions?\\b)");
 
     private static final Pattern WAKE_LEADING = Pattern.compile(
             "^\\s*(?:(?:hey|hay|hi|ok|okay)\\s+)?(?:vision|visual|wishing|divisions?)\\b[\\s,.:;-]*",
@@ -36,22 +36,33 @@ public final class Wake {
         return text != null && WAKE_LEADING.matcher(text).find();
     }
 
-    /** Removes a leading "hey vision" (if present) and returns the remaining command. */
+    /** Removes leading wake words ("Vision", "Hey Vision") and returns the remaining command. */
     public static String stripLeading(String text) {
         if (text == null) return "";
-        Matcher m = WAKE_LEADING.matcher(text);
-        if (m.find()) {
-            return text.substring(m.end()).trim();
+        String cur = text.trim();
+        for (int i = 0; i < 3; i++) {
+            Matcher m = WAKE_LEADING.matcher(cur);
+            if (!m.find()) break;
+            String next = cur.substring(m.end()).trim();
+            if (next.equals(cur)) break;
+            cur = next;
         }
-        return text.trim();
+        return cur;
     }
 
-    /** Returns the text after the first wake phrase anywhere in the sentence. */
+    /**
+     * Returns the text around the first wake phrase. "Vision open YouTube" ->
+     * "open YouTube"; "stop Vision" -> "stop"; "Vision" -> "".
+     */
     public static String remainderAfterWake(String text) {
         if (text == null) return "";
         Matcher m = WAKE_ANYWHERE.matcher(text);
         if (m.find()) {
-            return text.substring(m.end()).replaceAll("^[\\s,.:;-]+", "").trim();
+            String before = text.substring(0, m.start()).replaceAll("[\\s,.:;-]+$", "").trim();
+            String after = text.substring(m.end()).replaceAll("^[\\s,.:;-]+", "").trim();
+            if (before.isEmpty()) return after;
+            if (after.isEmpty()) return before;
+            return before + " " + after;
         }
         return text.trim();
     }

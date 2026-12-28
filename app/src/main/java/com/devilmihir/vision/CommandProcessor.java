@@ -46,6 +46,38 @@ public final class CommandProcessor {
                     + "ringtones|notifications|podcasts|audiobooks)\\b).*",
             Pattern.DOTALL);
 
+    private static final Pattern PHOTO_CMD = Pattern.compile(
+            "^(?:please\\s+)?(?:camera\\s+se\\s+)?(?:"
+                    + "(?:take|click|capture|snap|kheencho|kheench|khincho|khinch|le|lo|lelo)\\s+"
+                    + "(?:a\\s+|an\\s+|ek\\s+|my\\s+|the\\s+)?(?:photo|picture|pic|selfie|tasveer|image)"
+                    + "|(?:photo|picture|pic|selfie|tasveer|image|photo\\s+camera)\\s+(?:se\\s+)?"
+                    + "(?:click|take|capture|kheencho|kheench|khincho|khinch|le|lo|lelo)"
+                    + ")\\s*(?:karo|karna|kar\\s+do|do|now|please|lelo)?$");
+
+    private static final Pattern DELAY_PREFIX = Pattern.compile(
+            "^(\\d+(?:\\.\\d+)?|[a-z]+)\\s*"
+                    + "(seconds?|secs?|minutes?|mins?|hours?|hrs?|ghant[ae]|ghanto|ghanton|min|sec|hr|s|m|h)\\b"
+                    + "\\s*(?:ke\\s+baad|ke\\s+bad|baad|bad|mein|me|after|later)?\\s*(.*)$");
+
+    private static final Pattern DELAY_SUFFIX = Pattern.compile(
+            "^(.+?)\\s+(\\d+(?:\\.\\d+)?|[a-z]+)\\s*"
+                    + "(seconds?|secs?|minutes?|mins?|hours?|hrs?|ghant[ae]|ghanto|ghanton|min|sec|hr|s|m|h)"
+                    + "\\s+(?:ke\\s+baad|ke\\s+bad|baad|bad|mein|me|later)$");
+
+    private static final Pattern DELAY_SUFFIX_EN = Pattern.compile(
+            "^(.+?)\\s+(?:after|in)\\s+(\\d+(?:\\.\\d+)?|[a-z]+)\\s*"
+                    + "(seconds?|secs?|minutes?|mins?|hours?|hrs?|ghant[ae]|ghanto|ghanton|min|sec|hr|s|m|h)$");
+
+    /** Destructive / outward actions are never scheduled silently. */
+    private static final Pattern SCHEDULE_UNSAFE = Pattern.compile(
+            ".*\\b(uninstall|delete|remove|erase|format|wipe|power\\s+off|shut\\s*down|restart|reboot|"
+                    + "send|sms|text|message|whatsapp|telegram|call|dial|pay|payment|bank|transfer|"
+                    + "order|purchase)\\b.*");
+
+    private static final Pattern SCHEDULE_SECRET = Pattern.compile(
+            ".*\\b(otp|password|passcode|pass\\s+code|pin|secret|upi|bank|banking|payment|"
+                    + "credit\\s+card|debit\\s+card|cvv|account\\s+number)\\b.*");
+
     private final Context ctx;
     private final Prefs prefs;
     private final VisionHost host;
@@ -155,6 +187,9 @@ public final class CommandProcessor {
             return;
         }
 
+        // ---- Delayed / waiting tasks (up to 24 h, runs even while Vision sleeps) ----
+        if (handleDelayedTask(norm)) return;
+
         // ---- Uninstall app (must come before file delete) ----
         if (handleUninstall(original, lower)) return;
 
@@ -184,6 +219,9 @@ public final class CommandProcessor {
         // ---- Navigation & browser ----
         if (handleGlobalPanels(norm)) return;
         if (handleSearchAndWeb(original, lower, norm)) return;
+
+        // ---- Photos (background camera capture) ----
+        if (handlePhoto(norm)) return;
 
         // ---- Screen reading / tap / type / scroll ----
         if (handleReadScreen(norm)) return;
@@ -675,10 +713,45 @@ public final class CommandProcessor {
             say(PhoneActions.navigateTo(ctx, orig(original, m, 1)));
             return true;
         }
+        // ---- Internet lookup answered by the Colab core (Obscura browser search), not just opening Google ----
+        m = Pattern.compile("^(?:search|look\\s*up|lookup|find|dhundo|dhoondo|khojo)\\s+"
+                + "(?:on\\s+|the\\s+)?(?:internet|web|online|net)\\s+(?:for\\s+|about\\s+)?(.+)$").matcher(lower);
+        if (m.matches()) {
+            webSearchWithBrainOrDirect(orig(original, m, 1));
+            return true;
+        }
+        m = Pattern.compile("^(?:internet|net|web)\\s+(?:par|pe|me|mein)\\s+(.+?)\\s+"
+                + "(?:dhundo|dhoondo|khojo|search\\s+karo|dekho|check\\s+karo)$").matcher(lower);
+        if (m.matches()) {
+            webSearchWithBrainOrDirect(orig(original, m, 1));
+            return true;
+        }
+        m = Pattern.compile("^(?:google\\s+par|google\\s+pe)\\s+(.+?)\\s+"
+                + "(?:dhundo|dhoondo|khojo|search\\s+karo)$").matcher(lower);
+        if (m.matches()) {
+            webSearchWithBrainOrDirect(orig(original, m, 1));
+            return true;
+        }
+        // ---- Browse a page with Obscura (through the Colab core) and read it back ----
+        m = Pattern.compile("^(?:browse|read\\s+(?:the\\s+)?(?:page|website|site|webpage|article|link)|"
+                + "page\\s+padho|website\\s+padho)\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            String arg = orig(original, m, 1);
+            String u = spokenUrl(arg);
+            String check = u.toLowerCase(Locale.ROOT);
+            if (check.contains(".") || check.startsWith("http") || check.startsWith("www")) {
+                browseWithBrainOrDirect(u);
+            } else {
+                webSearchWithBrainOrDirect(arg);
+            }
+            return true;
+        }
         m = Pattern.compile("^(?:search\\s+(?:the\\s+)?(?:google|web|internet)\\s+for|search\\s+for|google|search)\\s+(.+)$")
                 .matcher(lower);
         if (m.matches()) {
-            say(PhoneActions.webSearch(ctx, orig(original, m, 1)));
+            String q = orig(original, m, 1);
+            // "search web for ..." is handled above; plain "search ..." opens Google in the browser.
+            say(PhoneActions.webSearch(ctx, q));
             return true;
         }
         m = Pattern.compile("^(?:open\\s+(?:website|site|url|link)\\s+|go\\s+to\\s+)(.+)$").matcher(lower);
@@ -694,6 +767,39 @@ public final class CommandProcessor {
         return false;
     }
 
+    private void webSearchWithBrainOrDirect(String query) {
+        String q = query == null ? "" : query.trim();
+        if (q.isEmpty()) return;
+        if (llm.isConfigured()) {
+            llm.handle("Search the web for \"" + q + "\" and tell me the answer in a short natural reply.");
+        } else {
+            String results = WebTools.search(prefs, q);
+            speech.speak("Here is what I found. " + speakable(results, 550));
+        }
+    }
+
+    private void browseWithBrainOrDirect(String url) {
+        if (url == null || url.trim().isEmpty()) return;
+        if (llm.isConfigured()) {
+            llm.handle("Use the browser to open " + url + " and tell me what it says in a short natural reply.");
+        } else {
+            String content = WebTools.fetchPage(prefs, url);
+            speech.speak("Here is what the page says. " + speakable(content, 650));
+        }
+    }
+
+    private static String speakable(String text, int max) {
+        if (text == null) return "";
+        String s = text.replaceAll("(?i)https?://\\S+", " ");
+        s = s.replaceAll("[#*_`>]+", " ");
+        s = s.replaceAll("\\s+", " ").trim();
+        if (s.length() <= max) return s;
+        String cut = s.substring(0, max);
+        int dot = Math.max(cut.lastIndexOf(". "), Math.max(cut.lastIndexOf("? "), cut.lastIndexOf("! ")));
+        if (dot > max / 2) cut = cut.substring(0, dot + 1);
+        return cut.trim();
+    }
+
     /** Converts speech-recognised URLs ("google dot com slash search") to plain URLs. */
     private static String spokenUrl(String raw) {
         String u = raw == null ? "" : raw.trim();
@@ -703,6 +809,119 @@ public final class CommandProcessor {
         u = u.replaceAll("\\s*([./:])\\s*", "$1");
         if (u.startsWith("www.")) u = "https://" + u;
         return u;
+    }
+
+    // ---------------------------------------------------------------------
+    // Delayed tasks + photo
+    // ---------------------------------------------------------------------
+
+    private boolean handleDelayedTask(String norm) {
+        if (norm == null || norm.trim().isEmpty()) return false;
+
+        String command = null;
+        long seconds = -1L;
+        Matcher prefix = DELAY_PREFIX.matcher(norm);
+        if (prefix.matches()) {
+            String amount = prefix.group(1);
+            String unit = prefix.group(2);
+            String rest = prefix.group(3);
+            Long n = spokenNumber(amount);
+            if (n != null && rest != null) {
+                seconds = n * unitSeconds(unit);
+                command = rest.trim();
+            }
+        }
+
+        if (seconds < 0L) {
+            Matcher suffixEn = DELAY_SUFFIX_EN.matcher(norm);
+            if (suffixEn.matches()) {
+                Long n = spokenNumber(suffixEn.group(2));
+                if (n != null) {
+                    seconds = n * unitSeconds(suffixEn.group(3));
+                    command = suffixEn.group(1).trim();
+                }
+            }
+        }
+
+        if (seconds < 0L) {
+            Matcher suffix = DELAY_SUFFIX.matcher(norm);
+            if (suffix.matches()) {
+                Long n = spokenNumber(suffix.group(2));
+                if (n != null) {
+                    seconds = n * unitSeconds(suffix.group(3));
+                    command = suffix.group(1).trim();
+                }
+            }
+        }
+
+        if (seconds < 0L || command == null || command.isEmpty()) return false;
+        if (seconds <= 0L || seconds * 1000L > TaskScheduler.MAX_DELAY_MS) {
+            speech.speak("The delay must be from one second up to twenty four hours.");
+            return true;
+        }
+
+        String cNorm = Wake.normalize(command);
+        if (SCHEDULE_SECRET.matcher(cNorm).matches()) {
+            speech.speak("Sorry, I won't schedule passwords, OTPs, PINs or banking details.");
+            return true;
+        }
+        if (SCHEDULE_UNSAFE.matcher(cNorm).matches()) {
+            speech.speak("That delayed action needs direct confirmation and isn't safe to schedule automatically.");
+            return true;
+        }
+
+        long due = host.scheduleTask(command, seconds * 1000L);
+        if (due > 0L) {
+            speech.speak("Scheduled after " + TaskScheduler.formatDuration(seconds)
+                    + ": " + command);
+        } else {
+            speech.speak("I couldn't schedule that. The session must be running and the delay under twenty four hours.");
+        }
+        return true;
+    }
+
+    private static Long spokenNumber(String s) {
+        if (s == null) return null;
+        String n = s.trim().toLowerCase(Locale.ROOT);
+        if (n.matches("\\d+(?:\\.\\d+)?")) {
+            try { return (long) Math.ceil(Double.parseDouble(n)); } catch (Throwable t) { return null; }
+        }
+        switch (n) {
+            case "ek": case "one": case "a": case "an": return 1L;
+            case "do": case "two": return 2L;
+            case "teen": case "three": return 3L;
+            case "char": case "four": return 4L;
+            case "paanch": case "five": return 5L;
+            case "chhah": case "six": return 6L;
+            case "saat": case "seven": return 7L;
+            case "aath": case "eight": return 8L;
+            case "nau": case "nine": return 9L;
+            case "das": case "ten": return 10L;
+            case "barah": case "twelve": return 12L;
+            case "pandrah": case "fifteen": return 15L;
+            case "tees": case "thirty": return 30L;
+            default: return null;
+        }
+    }
+
+    private static long unitSeconds(String unit) {
+        if (unit == null) return 1L;
+        String u = unit.toLowerCase(Locale.ROOT);
+        if (u.matches("s|sec|secs|second|seconds")) return 1L;
+        if (u.matches("m|min|mins|minute|minutes")) return 60L;
+        if (u.matches("h|hr|hrs|hour|hours|ghanta|ghante|ghanto|ghanton")) return 3600L;
+        return 1L;
+    }
+
+    private boolean handlePhoto(String n) {
+        if (!PHOTO_CMD.matcher(n).matches()
+                && !n.equals("photo") && !n.equals("take photo") && !n.equals("click photo")
+                && !n.equals("photo kheencho") && !n.equals("tasveer kheencho")
+                && !n.equals("selfie") && !n.equals("take selfie")) return false;
+        boolean front = n.contains("selfie") || n.contains("front camera")
+                || n.contains("selfie camera") || n.contains("saamne");
+        say(PhoneActions.takePhoto(ctx, front));
+        return true;
     }
 
     // ---------------------------------------------------------------------
@@ -991,8 +1210,10 @@ public final class CommandProcessor {
                 || n.equals("commands") || n.equals("features") || n.equals("kya kar sakte ho")
                 || n.equals("tum kya kar sakte ho")) {
             speech.speak("I can open apps, tap and type, scroll, read the screen, change volume, "
-                    + "brightness, torch, Wi-Fi and Bluetooth, control music, lock or unlock the phone "
-                    + "with your saved PIN, manage files, call, text, uninstall apps, and use the power menu. "
+                    + "brightness, torch, Wi-Fi and Bluetooth, control music, take photos, and schedule "
+                    + "waiting tasks for up to twenty four hours. I can search and browse the internet, "
+                    + "lock or unlock the phone with your saved PIN, manage files, call, text, uninstall "
+                    + "apps, and use the power menu. Say Vision to wake me, and stop vision to end the session. "
                     + "Say type otp followed by the digits to enter a secret once without saving it. "
                     + "Connect a Colab or Gemini brain in settings for open-ended requests.");
             return true;

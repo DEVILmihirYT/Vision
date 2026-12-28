@@ -2,13 +2,13 @@
 
 **Vision** is a voice-controlled Android assistant that answers only to its enrolled speaker.
 
-- 🎙️ **First-run enrollment:** record **"Hello Vision, I'm &lt;your name&gt;"** three times. Vision builds a voiceprint on the phone and checks every wake word / command against it.
-- 🌙 **Wake & sleep:** wake with **"Hey Vision"**. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** and needs **"Hey Vision"** again.
-- ⏱️ **Up to 24 hours:** runs as a foreground service with a microphone type + wake lock, for a maximum of 24 hours or until you say **"stop vision"** (or tap Stop).
+- 🎙️ **First-run enrollment:** say **"Hello" three times**. Vision builds a voiceprint on the phone and checks every wake word / command against it.
+- 🌙 **Wake & sleep:** wake with **"Vision"** — no "Hey" needed. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** and needs **"Vision"** again.
+- ⏱️ **Up to 24 hours:** runs as a foreground service with microphone + wake lock for up to 24 hours or until you say **"stop vision"** (or tap Stop). Delayed/waiting tasks are built in (no setting) and can run up to the 24-hour session limit.
 - 📴 **Offline speech:** bundled **Vosk** Indian-English model (8 kHz) — no internet needed for wake word, enrollment or built-in commands.
 - 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use a self-hosted **GPT-OSS 20B Colab brain** (auto-discovery, auto-refresh) and/or any OpenAI-compatible endpoint with a **free API key you enter in the app**. Vision never depends on Colab — without it, offline rules + your fallback key still work.
 - 🔐 **Saved mobile PIN unlock + one-time secrets:** save your numeric phone PIN encrypted with Android Keystore and say **"unlock phone"** on the lock screen. For a bank OTP/password, tap the field and say **"type otp 123456"** or **"type password ..."** — Vision types it once and never stores, speaks, logs or sends it to any AI.
-- 📱 **Phone control:** open/launch apps, tap text, type, scroll, read the screen, volume, brightness, torch, Wi-Fi/Bluetooth settings, media keys, calls, SMS, uninstall, power menu, lock/unlock screen, and file read/write/edit/delete/list/copy/move (with All-files access).
+- 📱 **Phone control:** open/launch apps, tap text, type, scroll, read the screen, volume, brightness, torch, Wi-Fi/Bluetooth settings, media keys, calls, SMS, uninstall, power menu, lock/unlock screen, front/back photo capture, scheduled tasks, internet search/browser access, and file read/write/edit/delete/list/copy/move (with All-files access).
 - 🎨 **New identity:** the **Vision Portal** app icon — a glowing violet → magenta → cyan plasma ring with a particle orb, adaptive icon (API 26+), themed monochrome icon, and matching in-app header logo and violet/indigo theme.
 - ⚡ **Snappy replies:** low-reasoning GPT-OSS settings, short timeouts, cached Colab endpoint with quick fallback to Gemini so a dead Colab tunnel doesn't stall commands.
 
@@ -24,7 +24,7 @@ Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/rel
 1. **Install the APK** (allow "Install unknown apps" for your browser/files app if asked).
 2. Open **Vision**.
 3. **Voice enrollment (section 1):** type your name, tap **Record Enrollment (3 samples)**, and say
-   **"Hello Vision, I'm &lt;your name&gt;"** three times (4 seconds per sample).
+   **"Hello"** three times (4 seconds per sample).
    Vision checks the phrase with the offline recognizer and saves your voiceprint locally.
 4. Tap the permission buttons in **section 2**:
    - **Grant Microphone + Notifications**
@@ -36,19 +36,19 @@ Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/rel
 5. **Section 3 — Mobile PIN:** enter your lock-screen numeric PIN (4–10 digits) and tap **Save PIN (encrypted on this phone)**. It is encrypted with Android Keystore and stored only on this phone.
 6. **Section 4:** optional **Test my voice** (3 seconds) to see your match score vs. the threshold.
 7. **Section 5 — Optional cloud brain:** paste the Colab **Discovery JSON URL** and/or a free fallback Gemini key (see below).
-8. Tap **Start 24h Session**. A persistent notification appears: *Vision is sleeping — say "Hey Vision"*.
+8. Tap **Start 24h Session**. A persistent notification appears: *Vision is sleeping — say "Vision"*.
 
 ## How to use
 
 ```
-You:  "Hey Vision"
+You:  "Vision"
 Vision: "Yes?"
 You:  "Open YouTube"
 Vision: "Opening YouTube."
 ...  (no user voice for 10 seconds)
 Vision: "Going to sleep."
 
-You:  "Hey Vision, open WhatsApp"      ← wake + command in one breath works too
+You:  "Vision, open WhatsApp"          ← wake + command in one breath works too
 You:  "Tap Search"
 You:  "Type best biryani near me"
 You:  "Scroll down"
@@ -56,7 +56,7 @@ You:  "Read screen"
 You:  "Stop vision"                     ← ends the 24h session
 ```
 
-While sleeping, anything other than the wake word (or the wake word spoken by someone whose voiceprint does not match) is ignored. Every command while awake is also speaker-verified. With no verified user voice for 10 seconds Vision returns to sleep mode; it only wakes again on **"Hey Vision"**.
+While sleeping, anything other than the wake word (or the wake word spoken by someone whose voiceprint does not match) is ignored. Every command while awake is also speaker-verified. With no verified user voice for 10 seconds Vision returns to sleep mode; it only wakes again on **"Vision"**.
 
 ### Supported built-in commands (offline, Hinglish + English)
 
@@ -80,7 +80,7 @@ While sleeping, anything other than the wake word (or the wake word spoken by so
 
 ## Saved mobile PIN & one-time secrets (bank OTP / password)
 
-- **Phone PIN unlock:** save your numeric lock-screen PIN in Vision → section 3. It is encrypted with an AES-256-GCM key in **Android Keystore**; the key never leaves the Keystore and the PIN is never spoken, logged, or sent to any brain. On the lock screen, wake Vision with **"Hey Vision"** and say **"unlock phone"** (or **"pin dalo"**). Vision enters the PIN into the lock-screen PIN pad/field using Accessibility, then clears it from memory. Requires Accessibility enabled and screen on (Vision wakes the display).
+- **Phone PIN unlock:** save your numeric lock-screen PIN in Vision → section 3. It is encrypted with an AES-256-GCM key in **Android Keystore**; the key never leaves the Keystore and the PIN is never spoken, logged, or sent to any brain. On the lock screen, wake Vision with **"Vision"** and say **"unlock phone"** (or **"pin dalo"**). Vision enters the PIN into the lock-screen PIN pad/field using Accessibility, then clears it from memory. Requires Accessibility enabled and screen on (Vision wakes the display).
 - **One-time OTP / bank password:** focus the field (tap it once), then say **"type otp 123456"**, **"type otp is 1 2 3 4 5 6"**, **"type password blue42"**, or **"my password is blue42"**. Vision types the value once into the focused field via Accessibility (`ACTION_SET_TEXT`, no clipboard) and **does not save, repeat, speak aloud, log, or send it to any AI brain** — the safety guard runs before the cloud brain, and password/PIN fields are excluded from screen reading. Banking transfers, payments, card details and balance actions are still always refused.
 - **Limits:** speech recognition can mishear digits/letters (especially symbols in passwords), so verify the field before submitting; the PIN pad works on stock Android 15-style lock screens but OEM lock screens may differ; if the first attempt fails, unlock manually and check the saved PIN. The voiceprint is lightweight, not a bank-grade lock on the saved PIN.
 

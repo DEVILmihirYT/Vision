@@ -178,10 +178,10 @@ public class MainActivity extends Activity {
         // ---- Session card ----
         LinearLayout sessionCard = makeCard();
         sessionCard.addView(sectionTitle("24-hour session"));
-        sessionCard.addView(body("Wake word: \"Hey Vision\". After waking, speak a command. "
-                + "With no enrolled-user voice for 10 seconds, Vision sleeps and needs "
-                + "\"Hey Vision\" again. Say \"stop vision\" or tap Stop to end the session. "
-                + "Sessions stop automatically after 24 hours."));
+        sessionCard.addView(body("Wake word: \"Vision\" — no \"Hey\" needed. After waking, speak a command. "
+                + "Only your enrolled voice can control Vision. With no enrolled-user voice for 10 seconds, "
+                + "Vision sleeps and needs \"Vision\" again. Say \"stop vision\" or tap Stop to end the session. "
+                + "Delayed tasks work for up to 24 hours while the session is alive (no extra setting)."));
         statusView = new TextView(this);
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         statusView.setTextColor(COL_TEXT);
@@ -489,7 +489,7 @@ public class MainActivity extends Activity {
             long left = Math.max(0L, VisionService.SESSION_MAX_MS - elapsed);
             long mins = left / 60000L;
             sb.append("Session: RUNNING — ")
-                    .append(sleeping ? "SLEEPING (say \"Hey Vision\")" : "AWAKE (listening)").append('\n');
+                    .append(sleeping ? "SLEEPING (say \"Vision\")" : "AWAKE (listening)").append('\n');
             sb.append("Time left: ").append(String.format(Locale.US, "%dh %02dm", mins / 60, mins % 60))
                     .append(" of 24h\n");
             float score = prefs.getLastScore();
@@ -520,9 +520,9 @@ public class MainActivity extends Activity {
                 enrollFields.setVisibility(View.GONE);
                 reenrollBtn.setVisibility(View.VISIBLE);
             } else {
-                enrollInfoView.setText("Enter your name and tap Record. You will say the phrase "
-                        + "\"Hello Vision, I'm <your name>\" three times (4 seconds per sample). "
-                        + "Samples are checked with the offline recognizer and turned into your voiceprint.");
+                enrollInfoView.setText("Enter your name and tap Record. You will say only \"Hello\" three times "
+                        + "(4 seconds per sample). Samples are checked with the offline recognizer and turned "
+                        + "into your voiceprint. No long phrase is required.");
                 enrollFields.setVisibility(View.VISIBLE);
                 reenrollBtn.setVisibility(View.GONE);
             }
@@ -620,7 +620,7 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_CORE) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                toast("Microphone permission is required for enrollment and \"Hey Vision\".");
+                toast("Microphone permission is required for enrollment and \"Vision\".");
             }
         } else if (requestCode == REQ_EXTRA) {
             toast("Extra permissions updated.");
@@ -650,8 +650,8 @@ public class MainActivity extends Activity {
         if (t.isEmpty()) return false;
         String[] words = t.split("\\s+");
         if (words.length < 2) return false;
-        if (t.contains("vision") || t.contains("visual") || t.contains("wishing")
-                || t.contains("hello") || t.contains("helo") || t.contains("hallo")
+        if (t.contains("hello") || t.contains("helo") || t.contains("hallo")
+                || t.contains("vision") || t.contains("visual") || t.contains("wishing")
                 || t.contains("hay") || t.contains("hey")) {
             return true;
         }
@@ -683,7 +683,7 @@ public class MainActivity extends Activity {
         }
         if (name.length() > 40) name = name.substring(0, 40);
         final String finalName = name;
-        final String phrase = "Hello Vision, I'm " + finalName;
+        final String phrase = "Hello";
 
         busy = true;
         setBusyUi(true);
