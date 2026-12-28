@@ -90,18 +90,23 @@ jobs:
             - First run: record **"Hello Vision, I'm <your name>"** (3 samples). Vision builds a voiceprint and responds only to the enrolled speaker (lightweight on-device check).
             - Wake word: **"Hey Vision"**. After waking, speak a command. With no enrolled-user voice for **10 seconds**, Vision goes back to sleep and needs "Hey Vision" again.
             - Foreground service with microphone + wake lock: runs continuously for up to **24 hours**, until you say **"stop vision"** or tap Stop.
-            - Offline speech recognition (Vosk Indian-English model bundled), offline rule commands, optional OpenAI-compatible cloud brain with your own free API key entered in the app (never embedded in the APK).
-            - Phone control via Accessibility: open/launch apps, tap text, type, scroll, read screen, volume, brightness, Wi-Fi/Bluetooth settings, files read/write/edit/delete/listing (with All-files access), calls, SMS, uninstall, power menu, lock screen, torch, media keys, timers/help.
+            - Offline speech recognition (Vosk Indian-English model bundled), offline rule commands, optional OpenAI-compatible cloud brain with your own free API key or a Colab discovery URL entered in the app (never embedded in the APK).
+            - Optional free Colab GPT-OSS 20B brain: paste the notebook's Discovery JSON URL, Vision auto-fetches the endpoint/key, auto-refreshes on changes, and falls back quickly to your direct key (e.g. free Gemini) if Colab is offline. The app never depends on Colab.
+            - Saved mobile PIN unlock: PIN encrypted with Android Keystore; say **"unlock phone"** / **"pin dalo"** on the lock screen.
+            - One-time secret typing: focus a field and say **"type otp 123456"** or **"type password ..."** — typed once, never stored, spoken, logged or sent to the AI. Banking/payments/card actions are still refused.
+            - Phone control via Accessibility: open/launch apps, tap text, type, scroll, read screen, volume, brightness, Wi-Fi/Bluetooth settings, files read/write/edit/delete/listing (with All-files access), calls, SMS, uninstall, power menu, lock/unlock screen, torch, media keys, timers/help.
             - Destructive/outward actions (delete, uninstall, call, SMS, power off/restart) ask for a spoken **yes** confirmation first.
 
             ### Setup after install
             1. Open Vision, record enrollment phrase 3 times.
             2. Tap the permission buttons: Mic + Notifications, Accessibility Service, All files access, Modify settings, Battery optimization, Extra permissions.
-            3. Tap **Start 24h Session**, then say **"Hey Vision"** followed by a command.
+            3. (Optional) Save your numeric lock-screen PIN in section 3 (encrypted on phone), and paste your Colab Discovery JSON URL and/or free fallback API key in section 5.
+            4. Tap **Start 24h Session**, then say **"Hey Vision"** followed by a command.
 
             ### Honest limits
             - Speaker verification is a lightweight MFCC voiceprint, not bank-grade biometrics.
-            - Vision refuses passwords, OTPs, PINs, banking and payments.
+            - Colab auto-reconnect is best-effort: keep the Colab tab open; a fully reclaimed free Colab VM must be restarted with Run all (Vision then auto-discovers the new endpoint). Free Colab limits apply.
+            - PIN unlock / one-time typing depend on Accessibility and the phone's UI; speech recognition may mishear digits or symbols. Banking, payments, UPI and card details remain refused.
             - OEM battery management can still stop long-running microphone services; disable battery optimization for Vision.
             - Power off/restart and some settings toggles depend on the phone's Accessibility UI and may need manual confirmation.
             - No root/Shizuku: silent uninstall and true system reboot are not possible.

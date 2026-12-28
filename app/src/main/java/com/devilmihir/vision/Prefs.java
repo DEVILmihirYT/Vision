@@ -60,7 +60,59 @@ public final class Prefs {
     }
 
     public boolean hasUsableLlm() {
-        return isLlmEnabled() && !getLlmKey().isEmpty();
+        return isLlmEnabled() && (!getLlmKey().isEmpty() || !getDiscoveryUrl().isEmpty());
+    }
+
+    // ---- Colab discovery (auto-updating endpoint JSON) ----
+    public String getDiscoveryUrl() {
+        String u = sp.getString("llmDiscoveryUrl", "");
+        return u == null ? "" : u.trim();
+    }
+
+    public void setDiscoveryUrl(String url) {
+        sp.edit().putString("llmDiscoveryUrl", url == null ? "" : url.trim()).apply();
+    }
+
+    public String getDiscoveredUrl() {
+        String u = sp.getString("discUrl", "");
+        return u == null ? "" : u.trim();
+    }
+
+    public String getDiscoveredKey() {
+        String k = sp.getString("discKey", "");
+        return k == null ? "" : k.trim();
+    }
+
+    public String getDiscoveredModel() {
+        String m = sp.getString("discModel", "");
+        return m == null ? "" : m.trim();
+    }
+
+    public String getDiscoveredStatus() {
+        String s = sp.getString("discStatus", "");
+        return s == null ? "" : s.trim();
+    }
+
+    public long getDiscoveredAt() { return sp.getLong("discAt", 0L); }
+
+    public void saveDiscovered(String url, String key, String model, String status) {
+        sp.edit()
+                .putString("discUrl", url == null ? "" : url.trim())
+                .putString("discKey", key == null ? "" : key.trim())
+                .putString("discModel", model == null ? "" : model.trim())
+                .putString("discStatus", status == null ? "" : status.trim())
+                .putLong("discAt", System.currentTimeMillis())
+                .apply();
+    }
+
+    public void clearDiscovered() {
+        sp.edit()
+                .remove("discUrl")
+                .remove("discKey")
+                .remove("discModel")
+                .remove("discStatus")
+                .remove("discAt")
+                .apply();
     }
 
     // ---- Runtime status (written by VisionService, read by MainActivity) ----

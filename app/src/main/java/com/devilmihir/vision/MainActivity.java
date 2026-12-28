@@ -63,10 +63,13 @@ public class MainActivity extends Activity {
     private TextView enrollInfoView;
     private TextView testResultView;
     private TextView brainStatusView;
+    private TextView pinStatusView;
     private EditText nameInput;
     private EditText keyInput;
     private EditText urlInput;
     private EditText modelInput;
+    private EditText discoveryInput;
+    private EditText pinInput;
     private CheckBox llmCheck;
     private LinearLayout enrollFields;
     private Button enrollBtn;
@@ -238,9 +241,34 @@ public class MainActivity extends Activity {
         addButton(permCard, "Disable Battery Optimization", v -> requestIgnoreBattery());
         root.addView(permCard);
 
+        // ---- Mobile PIN / one-time secrets card ----
+        LinearLayout pinCard = makeCard();
+        pinCard.addView(sectionTitle("3. Mobile PIN & one-time secrets"));
+        pinCard.addView(body("Say \"unlock phone\" (or \"pin dalo\") and Vision enters your saved phone PIN "
+                + "on the lock screen. The PIN is encrypted with Android Keystore and stored only on this "
+                + "phone; Vision never speaks it, logs it or sends it to the AI. For a bank OTP or password, "
+                + "tap the field first, then say \"type otp 123456\" or \"type password ...\" — Vision types "
+                + "it once and does not save, repeat or send it to any brain. Vision still refuses payments, "
+                + "transfers and card actions."));
+        pinInput = makeEditText("Phone PIN (4–10 digits)", InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        pinInput.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter.LengthFilter(10)});
+        pinCard.addView(pinInput, editLp());
+        Button savePin = makeButton("Save PIN (encrypted on this phone)", COL_LIGHT_BTN, COL_NAVY);
+        savePin.setOnClickListener(v -> savePin());
+        pinCard.addView(savePin);
+        Button removePin = makeButton("Remove saved PIN", COL_LIGHT_BTN, COL_NAVY);
+        removePin.setOnClickListener(v -> removePin());
+        pinCard.addView(removePin);
+        pinStatusView = body("");
+        pinStatusView.setPadding(0, dp(8), 0, 0);
+        pinCard.addView(pinStatusView);
+        root.addView(pinCard);
+
         // ---- Speaker test card ----
         LinearLayout testCard = makeCard();
-        testCard.addView(sectionTitle("3. Speaker check"));
+        testCard.addView(sectionTitle("4. Speaker check"));
         testCard.addView(body("Record 3 seconds of any sentence to check how closely it matches your "
                 + "saved voiceprint. This is a lightweight on-device check, not bank-grade biometrics."));
         testBtn = makeButton("Test my voice (3 seconds)", COL_LIGHT_BTN, COL_NAVY);
@@ -256,11 +284,13 @@ public class MainActivity extends Activity {
 
         // ---- Brain card ----
         LinearLayout brainCard = makeCard();
-        brainCard.addView(sectionTitle("4. Optional cloud brain (free API key)"));
-        brainCard.addView(body("The offline rules handle common Hinglish/English commands. For "
-                + "open-ended requests, paste a free API key from an OpenAI-compatible provider "
-                + "(default: Google Gemini OpenAI-compatible endpoint). The key is stored only on "
-                + "this phone in Vision's private storage and is never built into the APK."));
+        brainCard.addView(sectionTitle("5. Optional cloud brain (Colab GPT-OSS 20B + fallback)"));
+        brainCard.addView(body("Offline rules handle common commands. For open-ended requests, paste the "
+                + "\"Discovery JSON URL\" printed by the Vision GPT-OSS 20B Colab notebook: Vision fetches "
+                + "the tunnel endpoint + key from it, auto-refreshes when the notebook restarts, and falls "
+                + "back to the direct endpoint below if Colab is offline. Paste a free Google Gemini API "
+                + "key + default URL as fallback (recommended). Keys stay only on this phone and are never "
+                + "built into the APK. The app does not depend on Colab."));
 
         llmCheck = new CheckBox(this);
         llmCheck.setText("Enable cloud brain for open-ended commands");
@@ -269,17 +299,24 @@ public class MainActivity extends Activity {
         llmCheck.setPadding(0, dp(6), 0, 0);
         brainCard.addView(llmCheck);
 
-        keyInput = makeEditText("API key (stored only on this phone)",
+        discoveryInput = makeEditText("Colab discovery JSON URL (optional, e.g. https://jsonstorage.com/...)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        brainCard.addView(discoveryInput, editLp());
+
+        keyInput = makeEditText("Fallback / direct API key (stored only on this phone)",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         brainCard.addView(keyInput, editLp());
-        urlInput = makeEditText("Endpoint URL (default: Gemini OpenAI-compatible)", InputType.TYPE_CLASS_TEXT
+        urlInput = makeEditText("Direct endpoint URL (default: Gemini OpenAI-compatible)", InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_URI);
         brainCard.addView(urlInput, editLp());
-        modelInput = makeEditText("Model (default: " + Prefs.DEFAULT_LLM_MODEL + ")", InputType.TYPE_CLASS_TEXT);
+        modelInput = makeEditText("Direct model (default: " + Prefs.DEFAULT_LLM_MODEL + ")", InputType.TYPE_CLASS_TEXT);
         brainCard.addView(modelInput, editLp());
         Button saveBrain = makeButton("Save brain settings", COL_LIGHT_BTN, COL_NAVY);
         saveBrain.setOnClickListener(v -> saveBrainSettings());
         brainCard.addView(saveBrain);
+        Button refreshDiscovery = makeButton("Refresh Colab discovery now", COL_LIGHT_BTN, COL_NAVY);
+        refreshDiscovery.setOnClickListener(v -> refreshDiscoveryNow());
+        brainCard.addView(refreshDiscovery);
         brainStatusView = body("");
         brainStatusView.setPadding(0, dp(8), 0, 0);
         brainCard.addView(brainStatusView);
@@ -288,9 +325,11 @@ public class MainActivity extends Activity {
         // ---- Footer ----
         TextView footer = new TextView(this);
         footer.setText("Notes: Offline speech recognition uses the bundled Vosk Indian-English "
-                + "model. Vision refuses passwords, OTPs, PINs, banking and payments. "
-                + "Power off/restart, uninstall and some Wi-Fi/Bluetooth toggles depend on the "
-                + "phone's Accessibility UI. No root/Shizuku: silent uninstall and true reboot "
+                + "model. Vision refuses banking payments/transfers and card details. It can enter "
+                + "your saved phone PIN on the lock screen and type a one-time OTP/password into the "
+                + "focused field on request, but never saves, speaks, logs or sends those secrets to "
+                + "the AI. Power off/restart, uninstall and some Wi-Fi/Bluetooth toggles depend on "
+                + "the phone's Accessibility UI. No root/Shizuku: silent uninstall and true reboot "
                 + "are not possible. OEM battery savers can still stop long microphone sessions, "
                 + "so disable battery optimization for Vision.");
         footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -300,6 +339,7 @@ public class MainActivity extends Activity {
         root.addView(footer);
 
         setContentView(scroll);
+        updatePinStatus();
         refreshStatus();
     }
 
@@ -834,6 +874,7 @@ public class MainActivity extends Activity {
 
     private void loadBrainSettings() {
         llmCheck.setChecked(prefs.isLlmEnabled());
+        discoveryInput.setText(prefs.getDiscoveryUrl());
         keyInput.setText(prefs.getLlmKey());
         urlInput.setText(prefs.getLlmUrl());
         modelInput.setText(prefs.getLlmModel());
@@ -842,9 +883,14 @@ public class MainActivity extends Activity {
 
     private void saveBrainSettings() {
         String key = keyInput.getText().toString().trim();
+        String discovery = discoveryInput.getText().toString().trim();
         boolean enabled = llmCheck.isChecked();
-        if (enabled && key.isEmpty()) {
-            toast("Paste a free API key, or uncheck the cloud brain.");
+        if (enabled && key.isEmpty() && discovery.isEmpty()) {
+            toast("Paste a Colab discovery URL or a free API key, or uncheck the cloud brain.");
+            return;
+        }
+        if (!discovery.isEmpty() && !discovery.startsWith("https://")) {
+            toast("Discovery JSON URL must start with https://");
             return;
         }
         String url = urlInput.getText().toString().trim();
@@ -855,21 +901,107 @@ public class MainActivity extends Activity {
         }
         String model = modelInput.getText().toString().trim();
         if (model.isEmpty()) model = Prefs.DEFAULT_LLM_MODEL;
+        String oldDiscovery = prefs.getDiscoveryUrl();
         prefs.saveLlm(enabled, key, url, model);
+        if (!discovery.equals(oldDiscovery)) {
+            prefs.setDiscoveryUrl(discovery);
+            prefs.clearDiscovered();
+        }
         updateBrainStatus();
         toast("Brain settings saved on this phone.");
     }
 
-    private void updateBrainStatus() {
-        if (prefs.hasUsableLlm()) {
-            String key = prefs.getLlmKey();
-            String tail = key.length() >= 4 ? key.substring(key.length() - 4) : "****";
-            brainStatusView.setText("Brain: ON • model " + prefs.getLlmModel() + " • key ending "
-                    + tail + " (stored only on this phone)");
-        } else if (prefs.isLlmEnabled()) {
-            brainStatusView.setText("Brain: ON but API key is missing. Paste a key or uncheck the brain.");
-        } else {
-            brainStatusView.setText("Brain: OFF — using offline rules only.");
+    private void refreshDiscoveryNow() {
+        String discovery = discoveryInput.getText().toString().trim();
+        if (!discovery.startsWith("https://")) {
+            toast("Paste the Colab discovery JSON URL first, then Save.");
+            return;
         }
+        toast("Checking Colab discovery...");
+        final String d = discovery;
+        io.execute(() -> {
+            String old = prefs.getDiscoveryUrl();
+            prefs.setDiscoveryUrl(d);
+            if (!d.equals(old)) prefs.clearDiscovered();
+            final String msg = LlmBrain.refreshDiscoveryForUi(prefs);
+            postUi(() -> {
+                toast(msg);
+                updateBrainStatus();
+            });
+        });
+    }
+
+    private void updateBrainStatus() {
+        StringBuilder sb = new StringBuilder();
+        if (prefs.hasUsableLlm()) {
+            sb.append("Brain: ON\n");
+            String disc = prefs.getDiscoveryUrl();
+            if (!disc.isEmpty()) {
+                String status = prefs.getDiscoveredStatus();
+                if ("ready".equalsIgnoreCase(status) && !prefs.getDiscoveredUrl().isEmpty()) {
+                    long ago = Math.max(0L, (System.currentTimeMillis() - prefs.getDiscoveredAt()) / 1000L);
+                    sb.append("Colab GPT-OSS via discovery: READY (updated ").append(ago)
+                            .append("s ago) — auto-refreshes\n");
+                } else if (!status.isEmpty() && !"ready".equalsIgnoreCase(status)) {
+                    sb.append("Colab GPT-OSS: ").append(status)
+                            .append(" — will retry on next command\n");
+                } else {
+                    sb.append("Colab GPT-OSS: not fetched yet — tap Refresh or just ask a question\n");
+                }
+            } else {
+                sb.append("Colab discovery: not set (add the notebook's Discovery JSON URL to auto-connect)\n");
+            }
+            String key = prefs.getLlmKey();
+            if (!key.isEmpty()) {
+                String tail = key.length() >= 4 ? key.substring(key.length() - 4) : "****";
+                sb.append("Fallback endpoint: ").append(prefs.getLlmModel())
+                        .append(" • key ending ").append(tail).append(" (on this phone only)\n");
+            } else if (!disc.isEmpty()) {
+                sb.append("Fallback endpoint: none (add a free Gemini key so Vision still answers if Colab stops)\n");
+            }
+        } else if (prefs.isLlmEnabled()) {
+            sb.append("Brain: ON but no discovery URL or API key is saved. Add one or uncheck the brain.");
+        } else {
+            sb.append("Brain: OFF — using offline rules only.");
+        }
+        brainStatusView.setText(sb.toString().trim());
+    }
+
+    // ---------------------------------------------------------------------
+    // Mobile PIN settings (encrypted with Android Keystore)
+    // ---------------------------------------------------------------------
+
+    private void updatePinStatus() {
+        if (pinStatusView == null) return;
+        if (SecretStore.hasPin(this)) {
+            pinStatusView.setText("PIN: SAVED — encrypted with Android Keystore on this phone. "
+                    + "Say \"unlock phone\" on the lock screen.");
+        } else {
+            pinStatusView.setText("PIN: not saved. Vision cannot unlock the lock screen yet.");
+        }
+    }
+
+    private void savePin() {
+        String pin = pinInput.getText().toString().trim();
+        if (pin.length() < 4 || pin.length() > 10 || !pin.matches("[0-9]+")) {
+            toast("Enter a numeric PIN of 4 to 10 digits.");
+            return;
+        }
+        boolean ok = SecretStore.savePin(this, pin);
+        pin = null;
+        pinInput.setText("");
+        if (!ok) {
+            toast("Couldn't encrypt the PIN with Android Keystore. PIN not saved.");
+            return;
+        }
+        updatePinStatus();
+        toast("PIN saved encrypted on this phone.");
+    }
+
+    private void removePin() {
+        SecretStore.clearPin(this);
+        pinInput.setText("");
+        updatePinStatus();
+        toast("Saved PIN removed.");
     }
 }

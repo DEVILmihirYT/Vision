@@ -6,32 +6,36 @@
 - 🌙 **Wake & sleep:** wake with **"Hey Vision"**. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** and needs **"Hey Vision"** again.
 - ⏱️ **Up to 24 hours:** runs as a foreground service with a microphone type + wake lock, for a maximum of 24 hours or until you say **"stop vision"** (or tap Stop).
 - 📴 **Offline speech:** bundled **Vosk** Indian-English model (8 kHz) — no internet needed for wake word, enrollment or built-in commands.
-- 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use any OpenAI-compatible endpoint with a **free API key you enter in the app**.
-- 📱 **Phone control:** open/launch apps, tap text, type, scroll, read the screen, volume, brightness, torch, Wi-Fi/Bluetooth settings, media keys, calls, SMS, uninstall, power menu, lock screen, and file read/write/edit/delete/list/copy/move (with All-files access).
+- 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use a self-hosted **GPT-OSS 20B Colab brain** (auto-discovery, auto-refresh) and/or any OpenAI-compatible endpoint with a **free API key you enter in the app**. Vision never depends on Colab — without it, offline rules + your fallback key still work.
+- 🔐 **Saved mobile PIN unlock + one-time secrets:** save your numeric phone PIN encrypted with Android Keystore and say **"unlock phone"** on the lock screen. For a bank OTP/password, tap the field and say **"type otp 123456"** or **"type password ..."** — Vision types it once and never stores, speaks, logs or sends it to any AI.
+- 📱 **Phone control:** open/launch apps, tap text, type, scroll, read the screen, volume, brightness, torch, Wi-Fi/Bluetooth settings, media keys, calls, SMS, uninstall, power menu, lock/unlock screen, and file read/write/edit/delete/list/copy/move (with All-files access).
+- ⚡ **Snappy replies:** low-reasoning GPT-OSS settings, short timeouts, cached Colab endpoint with quick fallback to Gemini so a dead Colab tunnel doesn't stall commands.
 
 ## Download
 
 Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/releases/latest)**:
 
-- `Vision-v1.0.1.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. (v1.0.0 had an initial release; use v1.0.1 or newer.)
+- `Vision-v1.1.0.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. (v1.0.1 was the previous release; use v1.1.0 or newer.)
 - Minimum tested target: Android 15 (moto g35 5G class device).
 
 ## First-time setup
 
 1. **Install the APK** (allow "Install unknown apps" for your browser/files app if asked).
 2. Open **Vision**.
-3. **Voice enrollment:** type your name, tap **Record Enrollment (3 samples)**, and say
+3. **Voice enrollment (section 1):** type your name, tap **Record Enrollment (3 samples)**, and say
    **"Hello Vision, I'm &lt;your name&gt;"** three times (4 seconds per sample).
    Vision checks the phrase with the offline recognizer and saves your voiceprint locally.
-4. Tap the permission buttons in section 2:
+4. Tap the permission buttons in **section 2**:
    - **Grant Microphone + Notifications**
    - **Enable Accessibility Service** → find **Vision phone control** and turn it on
    - **Grant All Files Access** → allow "manage all files"
    - **Grant Contacts / SMS / Call / Camera** (needed for calls, SMS, contacts, torch)
    - **Allow Modify System Settings** (needed for brightness)
    - **Disable Battery Optimization** → Allow (keeps the 24h mic session alive)
-5. Optional: **Test my voice** (3 seconds) to see your match score vs. the threshold.
-6. Tap **Start 24h Session**. A persistent notification appears: *Vision is sleeping — say "Hey Vision"*.
+5. **Section 3 — Mobile PIN:** enter your lock-screen numeric PIN (4–10 digits) and tap **Save PIN (encrypted on this phone)**. It is encrypted with Android Keystore and stored only on this phone.
+6. **Section 4:** optional **Test my voice** (3 seconds) to see your match score vs. the threshold.
+7. **Section 5 — Optional cloud brain:** paste the Colab **Discovery JSON URL** and/or a free fallback Gemini key (see below).
+8. Tap **Start 24h Session**. A persistent notification appears: *Vision is sleeping — say "Hey Vision"*.
 
 ## How to use
 
@@ -64,7 +68,8 @@ While sleeping, anything other than the wake word (or the wake word spoken by so
 | Volume / screen | `volume up`, `volume down`, `mute`, `unmute`, `set volume to 60`, `brightness up`, `brightness down`, `set brightness to 40`, `flashlight on/off` |
 | Connectivity / media | `wifi on`, `wifi off`, `bluetooth on/off`, `play music`, `pause music`, `next song`, `previous song` |
 | Calls / SMS | `call Mihir`, `call 9876543210`, `message to Mihir saying hello`, `send sms to 9876543210 hello` |
-| Apps mgmt / power | `uninstall app YouTube`, `delete app Paytm`, `lock screen`, `restart phone`, `power off phone` |
+| Apps mgmt / power | `uninstall app YouTube`, `delete app Paytm`, `lock screen`, `unlock phone` / `pin dalo`, `restart phone`, `power off phone` |
+| PIN / secrets | `unlock phone`, `pin dalo`, `type otp 123456`, `otp dalo 123456`, `type otp is 1 2 3 4 5 6`, `type password blue42`, `enter password blue42`, `my password is blue42` (typed once, never saved) |
 | Files | `list files`, `list files in download`, `read file download notes dot txt`, `write hello world to download notes dot txt`, `create file download todo.txt with buy milk`, `append more text to download notes dot txt`, `edit file download notes.txt replace old with new`, `replace old with new in file download notes.txt`, `copy download a.txt to download b.txt`, `move download a.txt to download b.txt`, `create folder download Vision`, `delete download notes dot txt` |
 | Info | `time`, `date`, `battery`, `help` |
 
@@ -72,33 +77,55 @@ While sleeping, anything other than the wake word (or the wake word spoken by so
 
 **Confirmation:** delete, uninstall, call, SMS, power off and restart ask for a spoken **yes** first. Say **no** / **nahi** / **cancel** to abort.
 
-**Hard limits:** Vision refuses passwords, PINs, OTPs, banking and payments. It cannot press hardware keys directly, enter OTP screens, or do silent/root operations.
+## Saved mobile PIN & one-time secrets (bank OTP / password)
 
-## Optional cloud brain (free API key, never embedded)
+- **Phone PIN unlock:** save your numeric lock-screen PIN in Vision → section 3. It is encrypted with an AES-256-GCM key in **Android Keystore**; the key never leaves the Keystore and the PIN is never spoken, logged, or sent to any brain. On the lock screen, wake Vision with **"Hey Vision"** and say **"unlock phone"** (or **"pin dalo"**). Vision enters the PIN into the lock-screen PIN pad/field using Accessibility, then clears it from memory. Requires Accessibility enabled and screen on (Vision wakes the display).
+- **One-time OTP / bank password:** focus the field (tap it once), then say **"type otp 123456"**, **"type otp is 1 2 3 4 5 6"**, **"type password blue42"**, or **"my password is blue42"**. Vision types the value once into the focused field via Accessibility (`ACTION_SET_TEXT`, no clipboard) and **does not save, repeat, speak aloud, log, or send it to any AI brain** — the safety guard runs before the cloud brain, and password/PIN fields are excluded from screen reading. Banking transfers, payments, card details and balance actions are still always refused.
+- **Limits:** speech recognition can mishear digits/letters (especially symbols in passwords), so verify the field before submitting; the PIN pad works on stock Android 15-style lock screens but OEM lock screens may differ; if the first attempt fails, unlock manually and check the saved PIN. The voiceprint is lightweight, not a bank-grade lock on the saved PIN.
 
-For open-ended commands (e.g. *"open WhatsApp and message Mom that I'll be late"* → multi-step planning), Vision can call an OpenAI-compatible chat-completions endpoint:
+**Hard limits:** Vision still refuses payments, transfers, credit/debit card details, CVV, UPI and bank actions. It cannot bypass locks, enter a PIN you haven't saved/typed once, or do silent/root operations.
+
+## Optional cloud brain: Colab GPT-OSS 20B + fallback
+
+For open-ended commands (e.g. *"open WhatsApp and message Mom that I'll be late"* → multi-step planning), Vision can use an OpenAI-compatible chat-completions endpoint. Recommended setup:
+
+### A. Free GPT-OSS 20B on Google Colab (optional, auto-discovered)
+
+A ready Colab notebook **`Vision_GPT_OSS_20B_Server.ipynb`** (in the user's Google Drive → `Colab Notebooks`) runs **OpenAI `gpt-oss:20b`** (Ollama, MXFP4) on a free **Tesla T4** GPU and publishes a tiny JSON discovery file:
+
+1. Open the notebook in Colab: `Runtime → Change runtime type → T4 GPU → Save`, then `Runtime → Run all`.
+2. Wait 3–6 minutes on first run: it installs Ollama + cloudflared, pulls `gpt-oss:20b` (~13 GB), warms it on GPU, starts a Bearer-protected proxy on port 8000 and a Cloudflare quick tunnel, and prints the **Discovery JSON URL** (e.g. `https://jsonstorage.com/...`).
+3. In Vision → section 5, paste **only the Discovery JSON URL** into **Colab discovery JSON URL**, tap **Save brain settings**, then **Refresh Colab discovery now** (or just ask a question — Vision fetches it automatically).
+4. **Leave the notebook tab open** on Wi-Fi + charger. Its last cell keeps the runtime busy and installs a JS auto-reconnect helper that re-clicks Connect/Reconnect dialogs every 30 s. A background watchdog keeps Ollama, the proxy and the tunnel alive and republishes the discovery JSON whenever the tunnel URL changes.
+
+**Auto-connect & failover in Vision:** Vision caches the discovered endpoint/key for 3 minutes, re-reads the discovery JSON when stale or when a request fails, retries once if the tunnel URL/key actually changed, and otherwise falls back quickly to your direct endpoint (e.g. Gemini). After a Colab failure, the next 45 seconds prefer the fallback so voice replies stay fast. If the notebook is restarted and prints a new tunnel URL, Vision picks it up automatically from the same Discovery JSON URL.
+
+**Honest limits:** a free Colab VM can still be reclaimed (max ~12 h session, idle/usage limits, or if the tab is closed/backgrounded aggressively). The Android app cannot start a dead Colab VM on its own (that needs browser + Google login) — open the notebook and **Run all** again; Vision then auto-fetches the new endpoint. The discovery bin on jsonstorage expires after 30 days without a write (each heartbeat/restart extends it). The notebook embeds the write key for that discovery bin — **do not share the notebook publicly**; make your own bin/key if you fork it. GPT-OSS responses are non-streamed; simple replies took ~1.4 s and multi-action commands ~5 s in local tests, plus network/TTS latency. Keep the tab open for the VM to stay alive.
+
+### B. Free fallback API key (recommended so Vision still answers if Colab stops)
 
 1. Get a **free** API key from e.g. [Google AI Studio](https://aistudio.google.com/apikey) (Gemini has an OpenAI-compatible endpoint).
-2. In Vision → section 4: tick **Enable cloud brain**, paste your key, keep the default URL
+2. In Vision → section 5, paste it into **Fallback / direct API key**, keep the default URL
    `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` and model `gemini-3.5-flash-lite` (or your own compatible URL/model), tap **Save brain settings**.
+3. Both fields can be set together: Vision tries Colab GPT-OSS first, then Gemini. If only one is set, it uses that one. Without any of them, Vision still works fully offline with the built-in rules.
 
-- The key is stored **only on your phone** in Vision's private SharedPreferences; it is **not** in this repo or APK.
-- Without internet or key, Vision still works fully offline with the built-in rules.
-- The cloud brain receives the command text and the current screen's visible text. Don't use it on sensitive screens.
-- Safety guard runs before the brain: passwords/OTPs/banking/payments are always refused.
+- Keys are stored **only on your phone** in Vision's private SharedPreferences; they are **not** in this repo or APK.
+- The cloud brain receives the command text and the current screen's visible text (password fields are excluded; secret/banking commands are blocked before the brain). Don't use it on sensitive screens.
+- Safety guard runs before the brain: banking/payments/cards are always refused; one-time OTP/password typing is handled locally and never sent to any brain.
 
 ## Architecture
 
 | Piece | File |
 |---|---|
-| Dashboard, enrollment, speaker test, permissions, brain settings | `MainActivity.java` |
+| Dashboard, enrollment, speaker test, permissions, PIN & brain settings | `MainActivity.java` |
+| Keystore-encrypted phone PIN storage (AES-GCM) | `SecretStore.java` |
 | 24h foreground service, 10s sleep state machine, speaker gate, Vosk loop | `VisionService.java` |
 | Wake-word variants & stripping | `Wake.java` |
 | MFCC + delta voiceprint (48-D cosine) | `VoicePrint.java` |
-| Accessibility actions (tap text, type, scroll, read screen, switches, dialogs) | `VisionAccessibilityService.java` |
-| Apps, files, volume, brightness, torch, SMS, calls, power, uninstall | `PhoneActions.java` |
+| Accessibility actions (tap text, type, scroll, read screen, switches, dialogs, lock-screen PIN, one-time secret typing) | `VisionAccessibilityService.java` |
+| Apps, files, volume, brightness, torch, SMS, calls, power, uninstall, PIN unlock, one-time secret typing | `PhoneActions.java` |
 | Offline Hinglish/English command rules + confirmations | `CommandProcessor.java` |
-| Optional OpenAI-compatible 2-round agent loop | `LlmBrain.java` |
+| Optional OpenAI-compatible 2-round agent loop + Colab discovery/auto-refresh/failover | `LlmBrain.java` |
 | Android TTS with self-echo mute | `SpeechOutput.java` |
 | Bundled Vosk model extraction | `VoskModelManager.java` |
 
@@ -119,19 +146,23 @@ Local build (if you have the Android SDK): run the same model download step, the
 
 ## Honest limitations
 
-- **Voiceprint is lightweight, not bank-grade.** It is an MFCC mean/std/delta cosine similarity with a threshold calibrated from your 3 enrollment samples (0.68–0.85). Same-speaker commands in a new tone or noisy place may occasionally be rejected; a very similar voice may occasionally pass. Re-enroll in your normal speaking environment and use **Test my voice** to check. Do not rely on it as a security boundary for sensitive data.
+- **Voiceprint is lightweight, not bank-grade.** It is an MFCC mean/std/delta cosine similarity with a threshold calibrated from your 3 enrollment samples (0.68–0.85). Same-speaker commands in a new tone or noisy place may occasionally be rejected; a very similar voice may occasionally pass. Re-enroll in your normal speaking environment and use **Test my voice** to check. Do not rely on it as a security boundary for sensitive data — especially since the saved PIN can be unlocked by a verified-sounding voice command.
 - **24h continuous mic is subject to Android/OEM limits.** It uses a foreground service with type `microphone`, a partial wake lock, and battery-optimization exemption, but aggressive OEM battery savers or Android background restrictions can still kill it. Keep the notification visible and disable battery optimization for Vision.
+- **Colab auto-reconnect is best-effort.** The notebook's JS helper only works while the Colab tab stays open in a browser; a fully reclaimed free Colab VM must be started again with **Run all** (Vision then picks up the new endpoint from the discovery JSON automatically). Free Colab limits (~12 h max session, GPU quota/idle reclaim) apply and are outside Vision's control. The app itself has no Colab dependency.
+- **PIN unlock & one-time secret typing depend on Accessibility and the phone's UI.** Stock Android/Pixel-style lock-screen PIN pads and most EditText fields work; some OEM lock screens or custom banking keyboards may not expose nodes or may block `ACTION_SET_TEXT`. Speech recognition may mishear digits/letters (especially symbols), so check the field. The PIN is Keystore-encrypted at rest, but the app decrypts it when a speaker-verified "unlock phone" command runs.
+- **Banking/payment actions remain blocked.** Vision refuses transfers, payments, UPI, card details, CVV and balance checks; it only types a one-time OTP/password you dictate into a field you focused. It never stores, repeats, logs or sends those values to any AI.
 - **Background app launching** relies on the AccessibilityService (system-bound service exemption). If Accessibility is off, opening apps/URLs from the background may be blocked.
 - **Power off/restart & Wi-Fi/Bluetooth toggles** open the system power/settings UI and try to tap the right control via Accessibility. On some OEM skins you may need to confirm manually. Without root/Shizuku, a true silent reboot or silent uninstall is not possible.
 - **Recognition accuracy** depends on the small Indian-English Vosk model; it is best for English/Hinglish command words. Pure Hindi or heavy accents may be misrecognized; the optional cloud brain can recover open-ended requests when online.
-- **Free brain limits:** free-tier keys have rate limits; Vision reports a friendly message if rejected/limited.
-- **No passwords/OTPs/banking/payments** — hard-coded refusal, by design.
+- **Free brain limits:** free-tier keys have rate limits; Vision reports a friendly message if rejected/limited. GPT-OSS 20B on a free T4 is much slower than cloud Gemini; simple JSON voice replies measured ~1.4 s and complex multi-action commands ~5 s before network/TTS.
 
 ## Privacy
 
-- Voiceprint, name, session logs and optional API key stay in the app's private storage on the phone.
-- Offline speech recognition runs entirely on-device with Vosk.
-- Only if you enable the optional cloud brain does the command text + visible screen text go to the endpoint you configured.
+- Voiceprint, name, PIN ciphertext, session state and optional API keys/discovery cache stay in the app's private storage on the phone (`allowBackup=false`).
+- Offline speech recognition runs entirely on-device with Vosk; transcripts are not persisted or logged.
+- The phone PIN is encrypted with Android Keystore (AES-256-GCM) and only decrypted transiently when you say **"unlock phone"**.
+- One-time OTPs/passwords are typed directly into the focused field, are never stored or logged, and never reach TTS or the cloud brain; password/PIN fields are excluded from screen text.
+- Only if you enable the optional cloud brain does the command text + visible screen text go to the endpoint you configured (Colab GPT-OSS or your direct provider).
 
 ## License
 

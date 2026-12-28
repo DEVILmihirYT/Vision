@@ -141,9 +141,17 @@ public final class CommandProcessor {
             return;
         }
 
-        // ---- Safety guard ----
+        // ---- One-time secret typing (typed once; never stored, spoken back, or sent to a brain) ----
+        if (handleOneTimeSecret(original, lower)) return;
+
+        // ---- Saved mobile PIN unlock (PIN is Keystore-encrypted on this phone) ----
+        if (handleUnlock(norm)) return;
+
+        // ---- Safety guard (banking, payments, card details and anything secret-related we can't do safely) ----
         if (SAFETY_BLOCK.matcher(norm).matches()) {
-            speech.speak("Sorry, I cannot handle passwords, OTPs, PINs, banking or payments.");
+            speech.speak("Sorry, I cannot do banking, payments, transfers or card actions. "
+                    + "To type an OTP or password once, say: type otp 123456. "
+                    + "To unlock the phone with your saved PIN, say: unlock phone.");
             return;
         }
 
@@ -202,6 +210,129 @@ public final class CommandProcessor {
         } else {
             speech.speak("I don't know that command yet. Add a free brain key in Vision settings, or say help.");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Saved PIN unlock & one-time secret typing
+    // ---------------------------------------------------------------------
+
+    private boolean handleUnlock(String n) {
+        boolean unlock = n.equals("unlock") || n.equals("unlock phone") || n.equals("unlock the phone")
+                || n.equals("unlock my phone") || n.equals("unlock screen") || n.equals("unlock the screen")
+                || n.equals("phone unlock") || n.equals("phone unlock karo") || n.equals("mobile unlock")
+                || n.equals("mobile unlock karo") || n.equals("unlock karo") || n.equals("unlock kar do")
+                || n.equals("unlock phone karo") || n.equals("phone kholo") || n.equals("mobile kholo")
+                || n.equals("screen kholo") || n.equals("phone open karo") || n.equals("unlock karo phone")
+                || n.equals("screen unlock karo") || n.equals("lock open karo")
+                || n.equals("pin dalo") || n.equals("pin daalo") || n.equals("pin daal do")
+                || n.equals("pin enter karo") || n.equals("enter pin") || n.equals("enter the pin")
+                || n.equals("pin se unlock karo") || n.equals("pin se kholo");
+        if (!unlock) return false;
+        say(PhoneActions.unlockWithSavedPin(ctx));
+        return true;
+    }
+
+    /** Digits/words like "one two three" -> "123". Returns null if not purely numeric. */
+    private static String convertSpokenDigits(String raw) {
+        if (raw == null) return null;
+        String[] tokens = raw.trim().toLowerCase(Locale.ROOT).split("[\\s\\-,]+");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < tokens.length; i++) {
+            String tok = tokens[i];
+            if (tok.isEmpty()) continue;
+            if (tok.equals("double") || tok.equals("triple")) {
+                if (i + 1 >= tokens.length) return null;
+                String d = tokenDigit(tokens[++i]);
+                if (d == null) return null;
+                sb.append(d);
+                if (tok.equals("triple")) sb.append(d);
+                sb.append(d);
+                continue;
+            }
+            String d = tokenDigit(tok);
+            if (d == null) return null;
+            sb.append(d);
+        }
+        return sb.length() == 0 ? null : sb.toString();
+    }
+
+    private static String tokenDigit(String tok) {
+        if (tok == null || tok.isEmpty()) return null;
+        boolean allDigits = true;
+        for (int i = 0; i < tok.length(); i++) {
+            if (!Character.isDigit(tok.charAt(i))) { allDigits = false; break; }
+        }
+        if (allDigits) return tok;
+        switch (tok) {
+            case "zero": case "oh": case "o": return "0";
+            case "one": return "1";
+            case "two": case "to": case "too": return "2";
+            case "three": return "3";
+            case "four": case "for": return "4";
+            case "five": return "5";
+            case "six": return "6";
+            case "seven": return "7";
+            case "eight": case "ate": return "8";
+            case "nine": return "9";
+            default: return null;
+        }
+    }
+
+    /**
+     * Handles explicit one-time secret entry like "type otp 123456",
+     * "enter password blue42", "otp dalo 123456", "my password is blue42".
+     * The secret is typed into the focused field once and then dropped: it is
+     * never saved, logged, spoken aloud, or sent to the cloud brain.
+     */
+    private boolean handleOneTimeSecret(String original, String lower) {
+        String kind = "(password|passcode|pass\\s+code|otp|pin|secret\\s+code)";
+        Matcher m = Pattern.compile(
+                "^(?:type|enter|fill|likho|write|put)\\s+(?:the\\s+|my\\s+|this\\s+|one\\s+time\\s+)?"
+                        + kind + "\\s*[:\\-]?\\s+(.+)$").matcher(lower);
+        if (!m.matches()) {
+            m = Pattern.compile("^" + kind
+                    + "\\s+(?:dalo|daal\\s+do|daalo|likho|type\\s+karo|enter\\s+karo|fill\\s+karo)\\s+(.+)$")
+                    .matcher(lower);
+        }
+        if (!m.matches()) {
+            m = Pattern.compile("^(?:my\\s+|the\\s+)?" + kind + "\\s+(?:is|hai)\\s+(.+)$").matcher(lower);
+        }
+        if (!m.matches()) {
+            // Plain numeric form while a field is already focused: "otp 123456", "pin 4321".
+            m = Pattern.compile("^(otp|pin)\\s*[:\\-]?\\s+(.+)$").matcher(lower);
+        }
+        if (!m.matches()) return false;
+
+        String label = m.group(1).replaceAll("\\s+", " ");
+        String rawValue = orig(original, m, 2).trim();
+        // "type my password is blue42" / "enter otp is 123456" -> drop the copula.
+        String rawLower = rawValue.toLowerCase(Locale.ROOT);
+        if (rawLower.startsWith("is ")) rawValue = rawValue.substring(3).trim();
+        else if (rawLower.startsWith("hai ")) rawValue = rawValue.substring(4).trim();
+        if (rawValue.isEmpty()) return false;
+
+        boolean numericKind = label.equals("otp") || label.equals("pin") || label.equals("secret code");
+        String value;
+        if (numericKind) {
+            value = convertSpokenDigits(rawValue);
+            if (value == null || value.length() < 3) return false;
+        } else {
+            String vn = Wake.normalize(rawValue);
+            if (vn.isEmpty()) return false;
+            // Don't treat "password kya hai / change karo / bhool gaya" style questions as a secret.
+            if (vn.equals("kya hai") || vn.equals("kya h") || vn.equals("batao")
+                    || vn.equals("change karo") || vn.equals("reset karo")
+                    || vn.equals("bhool gaya") || vn.equals("bhul gaya")
+                    || vn.equals("bhool gya") || vn.equals("dalo") || vn.equals("daal do")
+                    || vn.equals("likho") || vn.equals("type karo") || vn.equals("enter karo")) {
+                return false;
+            }
+            if (rawValue.length() > 128) rawValue = rawValue.substring(0, 128);
+            value = rawValue;
+        }
+        say(PhoneActions.typeSecretOnce(ctx, label, value));
+        value = null;
+        return true;
     }
 
     // ---------------------------------------------------------------------
@@ -860,9 +991,10 @@ public final class CommandProcessor {
                 || n.equals("commands") || n.equals("features") || n.equals("kya kar sakte ho")
                 || n.equals("tum kya kar sakte ho")) {
             speech.speak("I can open apps, tap and type, scroll, read the screen, change volume, "
-                    + "brightness, torch, Wi-Fi and Bluetooth, control music, lock the phone, "
-                    + "manage files, call, text, uninstall apps, and use the power menu. "
-                    + "Add a free brain key in settings for open-ended requests.");
+                    + "brightness, torch, Wi-Fi and Bluetooth, control music, lock or unlock the phone "
+                    + "with your saved PIN, manage files, call, text, uninstall apps, and use the power menu. "
+                    + "Say type otp followed by the digits to enter a secret once without saving it. "
+                    + "Connect a Colab or Gemini brain in settings for open-ended requests.");
             return true;
         }
         if (n.equals("time") || n.equals("what time is it") || n.equals("whats the time")

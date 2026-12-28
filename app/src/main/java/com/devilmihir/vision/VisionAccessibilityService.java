@@ -3,6 +3,7 @@ package com.devilmihir.vision;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
+import android.app.KeyguardManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -10,6 +11,7 @@ import android.content.Intent;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
@@ -144,7 +146,10 @@ public class VisionAccessibilityService extends AccessibilityService {
         count[0]++;
         try {
             if (node.isVisibleToUser()) {
-                String t = nodeText(node);
+                // Never read password / PIN / OTP fields into screen text (TTS or LLM).
+                boolean secretField = false;
+                try { secretField = node.isPassword(); } catch (Throwable ignored) {}
+                String t = secretField ? "" : nodeText(node);
                 if (!t.isEmpty() && seen.add(t)) {
                     if (sb.length() > 0) sb.append('\n');
                     sb.append(t);
@@ -316,6 +321,203 @@ public class VisionAccessibilityService extends AccessibilityService {
             }
         } catch (Throwable ignored) {}
         return false;
+    }
+
+    private boolean setTextOnNode(AccessibilityNodeInfo target, String text) {
+        if (target == null || text == null) return false;
+        try {
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Types a one-time secret (OTP / password) into the focused field using
+     * ACTION_SET_TEXT only. No clipboard, no logging, no persistence.
+     */
+    public boolean setSecretOnFocused(String secret) {
+        if (secret == null || secret.isEmpty()) return false;
+        AccessibilityNodeInfo target = null;
+        for (AccessibilityNodeInfo root : roots()) {
+            try {
+                AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                if (f != null && f.isEditable()) {
+                    target = f;
+                    break;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (target == null) target = findEditable(true);
+        if (target == null) target = findEditable(false);
+        if (target == null) return false;
+        return setTextOnNode(target, secret);
+    }
+
+    // ---------------------------------------------------------------------
+    // Lock screen / saved PIN entry
+    // ---------------------------------------------------------------------
+
+    public boolean isKeyguardLocked() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public void wakeScreenForUnlock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isInteractive()) {
+                @SuppressWarnings("deprecation")
+                PowerManager.WakeLock wl = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                                | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                                | PowerManager.ON_AFTER_RELEASE,
+                        "Vision:unlockScreen");
+                wl.setReferenceCounted(false);
+                wl.acquire(6000L);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Enters the saved phone PIN on the lock screen.
+     * Returns 0 = unlocked (or already unlocked), 1 = PIN entered but still locked,
+     * -1 = no PIN field/keypad found.
+     */
+    public int enterKeyguardPin(String pin) {
+        if (pin == null || pin.isEmpty()) return -1;
+        if (!isKeyguardLocked()) return 0;
+        wakeScreenForUnlock();
+        sleepQuiet(650);
+        if (!isKeyguardLocked()) return 0;
+
+        // Strategy 1: a real editable PIN/password field is exposed on the lock screen.
+        AccessibilityNodeInfo field = findEditable(true);
+        if (field == null) field = findEditable(false);
+        if (field != null) {
+            if (!setTextOnNode(field, pin)) return -1;
+            sleepQuiet(250);
+            if (isKeyguardLocked()) clickAnyVisibleLabel(keyguardEnterLabels());
+            sleepQuiet(700);
+            if (isKeyguardLocked() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                try {
+                    field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                } catch (Throwable ignored) {}
+                sleepQuiet(800);
+            }
+            return isKeyguardLocked() ? 1 : 0;
+        }
+
+        // Strategy 2: tap the on-screen PIN pad digits. Re-scan after every tap.
+        // The lock-screen window can take a moment to appear after waking the display.
+        for (int wait = 0; wait < 8 && isKeyguardLocked(); wait++) {
+            if (clickKeyguardDigit(pin.charAt(0))) break;
+            if (wait == 7) return -1;
+            sleepQuiet(300);
+        }
+        if (!isKeyguardLocked()) return 0;
+        char[] digits = pin.toCharArray();
+        for (int i = 0; i < digits.length; i++) {
+            if (!isKeyguardLocked()) return 0;
+            char c = digits[i];
+            if (c < '0' || c > '9') return -1;
+            if (i > 0 && !clickKeyguardDigit(c)) return -1;
+            sleepQuiet(120);
+        }
+        sleepQuiet(250);
+        if (isKeyguardLocked()) {
+            clickAnyVisibleLabel(keyguardEnterLabels());
+            sleepQuiet(1000);
+        }
+        return isKeyguardLocked() ? 1 : 0;
+    }
+
+    private static Set<String> keyguardEnterLabels() {
+        Set<String> labels = new HashSet<>();
+        String[] arr = new String[]{"enter", "ok", "okay", "done", "check", "unlock", "confirm",
+                "go", "next", "return", "enter key", "arrow forward", "confirm pin", "unlock phone"};
+        for (String s : arr) labels.add(s);
+        return labels;
+    }
+
+    private boolean clickKeyguardDigit(char digit) {
+        String d = String.valueOf(digit);
+        String[] words = new String[]{"zero", "one", "two", "three", "four",
+                "five", "six", "seven", "eight", "nine"};
+        String word = words[digit - '0'];
+        for (AccessibilityNodeInfo root : roots()) {
+            ArrayDeque<Object[]> queue = new ArrayDeque<>();
+            queue.add(new Object[]{root, 0});
+            int visited = 0;
+            while (!queue.isEmpty() && visited < 2500) {
+                Object[] item = queue.poll();
+                AccessibilityNodeInfo node = (AccessibilityNodeInfo) item[0];
+                int depth = (Integer) item[1];
+                if (node == null || depth > 60) continue;
+                visited++;
+                try {
+                    if (node.isVisibleToUser()) {
+                        String raw = nodeText(node).toLowerCase(Locale.ROOT);
+                        String compact = raw.replaceAll("\\s+", " ").trim();
+                        boolean match = compact.equals(d) || compact.equals(word)
+                                || compact.equals("number " + d) || compact.equals("digit " + d)
+                                || compact.equals("key " + d);
+                        // AOSP keypad keys may read "1" or "1 abc" (digit + letters).
+                        if (!match && compact.startsWith(d) && compact.length() <= 7) {
+                            String rest = compact.substring(1).trim();
+                            if (!rest.isEmpty() && rest.matches("[a-z]{1,5}")) match = true;
+                        }
+                        if (match && clickNode(node)) return true;
+                    }
+                    int n = node.getChildCount();
+                    for (int i = 0; i < n; i++) {
+                        AccessibilityNodeInfo c = node.getChild(i);
+                        if (c != null) queue.add(new Object[]{c, depth + 1});
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private boolean clickAnyVisibleLabel(Set<String> labels) {
+        if (labels == null || labels.isEmpty()) return false;
+        for (AccessibilityNodeInfo root : roots()) {
+            ArrayDeque<Object[]> queue = new ArrayDeque<>();
+            queue.add(new Object[]{root, 0});
+            int visited = 0;
+            while (!queue.isEmpty() && visited < 2500) {
+                Object[] item = queue.poll();
+                AccessibilityNodeInfo node = (AccessibilityNodeInfo) item[0];
+                int depth = (Integer) item[1];
+                if (node == null || depth > 60) continue;
+                visited++;
+                try {
+                    if (node.isVisibleToUser()) {
+                        String raw = nodeText(node).toLowerCase(Locale.ROOT);
+                        if (labels.contains(raw)) {
+                            if (clickNode(node)) return true;
+                        }
+                    }
+                    int n = node.getChildCount();
+                    for (int i = 0; i < n; i++) {
+                        AccessibilityNodeInfo c = node.getChild(i);
+                        if (c != null) queue.add(new Object[]{c, depth + 1});
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return false;
+    }
+
+    private static void sleepQuiet(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
     private AccessibilityNodeInfo findEditable(boolean requireFocused) {

@@ -32,7 +32,7 @@ public final class SpeechOutput {
                 if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts.setLanguage(Locale.US);
                 }
-                tts.setSpeechRate(1.08f);
+                tts.setSpeechRate(1.12f);
                 tts.setPitch(1.0f);
                 ready = true;
                 String pending = pendingText;

@@ -555,6 +555,54 @@ public final class PhoneActions {
     }
 
     // ---------------------------------------------------------------------
+    // Saved mobile PIN unlock & one-time secret typing
+    // ---------------------------------------------------------------------
+
+    /** Enters the Keystore-encrypted phone PIN on the lock screen. PIN is never spoken or logged. */
+    public static Result unlockWithSavedPin(Context ctx) {
+        VisionAccessibilityService a = VisionAccessibilityService.getInstance();
+        if (a == null) {
+            return Result.fail("Accessibility is off. Enable Vision's Accessibility service first.");
+        }
+        String pin = SecretStore.getPin(ctx);
+        if (pin == null || pin.isEmpty()) {
+            return Result.fail("No mobile PIN is saved. Add it in Vision settings.");
+        }
+        int r;
+        try {
+            r = a.enterKeyguardPin(pin);
+        } finally {
+            pin = null;
+        }
+        if (r == 0) return Result.ok("Unlocked.");
+        if (r == 1) return Result.fail("PIN entered, but the phone stayed locked. "
+                + "Check the saved PIN in Vision settings, or unlock manually.");
+        return Result.fail("I couldn't find the PIN keypad on the lock screen. "
+                + "Try again with the screen on, or check Accessibility.");
+    }
+
+    /**
+     * Types a one-time OTP/password into the focused field. The value is never
+     * stored, logged, spoken, or sent to any brain; it is dropped right after typing.
+     */
+    public static Result typeSecretOnce(Context ctx, String label, String secret) {
+        if (secret == null || secret.trim().isEmpty()) {
+            return Result.fail("Say the " + (label == null ? "secret" : label)
+                    + " together with the command, for example: type otp 123456.");
+        }
+        VisionAccessibilityService a = VisionAccessibilityService.getInstance();
+        if (a == null) {
+            return Result.fail("Accessibility is off. Enable Vision's Accessibility service first.");
+        }
+        boolean ok = a.setSecretOnFocused(secret);
+        secret = null;
+        if (ok) {
+            return Result.ok("Typed it once. I did not save or remember it.");
+        }
+        return Result.fail("I couldn't find a text field. Tap the field first, then ask again. I did not save it.");
+    }
+
+    // ---------------------------------------------------------------------
     // Files
     // ---------------------------------------------------------------------
 
