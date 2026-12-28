@@ -13,7 +13,7 @@
 
 Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/releases/latest)**:
 
-- `Vision-v1.0.0.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading.
+- `Vision-v1.0.1.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. (v1.0.0 had an initial release; use v1.0.1 or newer.)
 - Minimum tested target: Android 15 (moto g35 5G class device).
 
 ## First-time setup

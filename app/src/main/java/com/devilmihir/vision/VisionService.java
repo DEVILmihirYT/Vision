@@ -288,6 +288,8 @@ public class VisionService extends Service implements VisionHost {
             short[] buf = new short[CHUNK];
             boolean suppressedPrev = false;
             long lastPartialCheck = 0L;
+            long lastAwakeVoiceCheck = 0L;
+            int readErrors = 0;
 
             while (running) {
                 int n = rec.read(buf, 0, CHUNK);
@@ -298,6 +300,18 @@ public class VisionService extends Service implements VisionHost {
                     mainHandler.post(this::stopByTimeLimit);
                     break;
                 }
+
+                if (n < 0) {
+                    readErrors++;
+                    if (readErrors > 25) throw new IOException("Microphone read failed (" + n + ")");
+                    try { Thread.sleep(50); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    continue;
+                }
+                readErrors = 0;
+                if (n == 0) continue;
 
                 boolean suppress = processing || stopping || speech.isSpeaking();
                 if (suppress) {
@@ -310,26 +324,34 @@ public class VisionService extends Service implements VisionHost {
                         clearRing();
                         lastUserVoiceMs = nowMono;
                         lastPartialCheck = 0L;
+                        lastAwakeVoiceCheck = 0L;
                     }
-                    if (n > 0) {
-                        ringAppend(buf, n);
-                        short[] ds = AudioUtil.downsample2(buf, n);
-                        boolean end = localRecognizer.acceptWaveForm(ds, ds.length);
-                        if (end) {
-                            String text = parseField(localRecognizer.getResult(), "text");
-                            handleFinal(text, nowMono);
-                        } else if (!awake && nowMono - lastPartialCheck >= 250) {
-                            lastPartialCheck = nowMono;
-                            String partial = parseField(localRecognizer.getPartialResult(), "partial");
+                    ringAppend(buf, n);
+                    short[] ds = AudioUtil.downsample2(buf, n);
+                    boolean end = localRecognizer.acceptWaveForm(ds, ds.length);
+                    if (end) {
+                        String text = parseField(localRecognizer.getResult(), "text");
+                        handleFinal(text, nowMono);
+                    } else if (nowMono - lastPartialCheck >= 250L) {
+                        lastPartialCheck = nowMono;
+                        String partial = parseField(localRecognizer.getPartialResult(), "partial");
+                        if (!awake) {
                             handlePartial(partial, nowMono);
+                        } else if (!partial.isEmpty() && nowMono - lastAwakeVoiceCheck >= 500L) {
+                            // User is mid-sentence: verified partial speech keeps the 10s sleep timer alive.
+                            lastAwakeVoiceCheck = nowMono;
+                            float sim = verifySpeaker(WAKE_TAIL_SAMPLES);
+                            if (sim >= 0 && sim >= prefs.getThreshold()) {
+                                lastUserVoiceMs = nowMono;
+                                prefs.setLastHeard(System.currentTimeMillis());
+                            }
                         }
                     }
                 }
 
-                // Sleep mode after 10 s with no verified user voice while awake.
+                // Sleep mode after 10 s with no verified enrolled-user voice while awake.
                 if (running && awake && !processing && !speech.isSpeaking() && !stopping) {
-                    if (nowMono - lastUserVoiceMs >= SLEEP_TIMEOUT_MS
-                            && !processor.hasPendingConfirmation()) {
+                    if (nowMono - lastUserVoiceMs >= SLEEP_TIMEOUT_MS) {
                         goToSleepInternal(true);
                     }
                 }

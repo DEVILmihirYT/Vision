@@ -58,8 +58,8 @@ public final class SpeechOutput {
     public void speak(final String text) {
         if (text == null || text.trim().isEmpty()) return;
         final String clean = text.trim();
-        // Rough budget in case an engine never fires onDone.
-        speakBudgetMs = Math.max(2500L, Math.min(30000L, clean.length() * 95L + 1800L));
+        // Rough budget in case an engine never fires onDone (long screen reads need time).
+        speakBudgetMs = Math.max(3000L, Math.min(90000L, clean.length() * 110L + 3000L));
         speakStartMs = SystemClock.elapsedRealtime();
         speaking = true;
         main.post(() -> {

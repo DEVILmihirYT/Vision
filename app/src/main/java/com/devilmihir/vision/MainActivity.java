@@ -591,14 +591,23 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static boolean looksLikeEnrollmentPhrase(String transcript) {
+    private static boolean looksLikeEnrollmentPhrase(String transcript, String name) {
         String t = Wake.normalize(transcript);
         if (t.isEmpty()) return false;
         String[] words = t.split("\\s+");
         if (words.length < 2) return false;
-        return t.contains("vision") || t.contains("visual") || t.contains("wishing")
+        if (t.contains("vision") || t.contains("visual") || t.contains("wishing")
                 || t.contains("hello") || t.contains("helo") || t.contains("hallo")
-                || t.contains("hay") || t.contains("hey");
+                || t.contains("hay") || t.contains("hey")) {
+            return true;
+        }
+        // Be forgiving if Vosk mangled the phrase but clearly heard the user's name.
+        String n = Wake.normalize(name);
+        if (!n.isEmpty()) {
+            String first = n.split("\\s+")[0];
+            if (first.length() >= 3 && t.contains(first)) return true;
+        }
+        return false;
     }
 
     private void startEnrollment() {
@@ -657,7 +666,7 @@ public class MainActivity extends Activity {
                         throw new IOException("Sample " + idx + " had no clear speech. "
                                 + "Please try again in a quieter place, a little louder.");
                     }
-                    if (!looksLikeEnrollmentPhrase(transcript)) {
+                    if (!looksLikeEnrollmentPhrase(transcript, finalName)) {
                         throw new IOException("Sample " + idx + " didn't sound like the phrase "
                                 + "(heard \"" + heard + "\"). Please say \"" + phrase + "\" clearly.");
                     }

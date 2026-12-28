@@ -35,8 +35,8 @@ public final class CommandProcessor {
             "negative", "n", "stop", "don't", "dont", "do not", "na karo", "cancel it"));
 
     private static final Pattern SAFETY_BLOCK = Pattern.compile(
-            ".*\\b(password|passcode|pass code|otp|pin|upi|bank|banking|payment|payments|paytm|"
-                    + "phonepe|gpay|google pay|credit card|debit card|cvv|net banking|send money|"
+            ".*\\b(password|passcode|pass code|otp|pin|upi|bank|banking|payment|payments|"
+                    + "pay bill|pay money|credit card|debit card|cvv|net banking|send money|"
                     + "transfer money|money transfer|balance check|account number)\\b.*");
 
     private static final Pattern PATH_HINT = Pattern.compile(
@@ -594,7 +594,7 @@ public final class CommandProcessor {
             if (text == null || text.isEmpty()) {
                 speech.speak("The screen has no readable text.");
             } else {
-                if (text.length() > 1200) text = text.substring(0, 1200) + ", and more.";
+                if (text.length() > 900) text = text.substring(0, 900) + ", and more.";
                 speech.speak("Screen says: " + text);
             }
             return true;
@@ -668,7 +668,7 @@ public final class CommandProcessor {
     // ---------------------------------------------------------------------
 
     private boolean handleOpenApp(String original, String lower, String n) {
-        Matcher m = Pattern.compile("^(?:open|launch|start|kholo|khol|chalao|chalu\\s+karo)\\s+(.+)$")
+        Matcher m = Pattern.compile("^(?:open|launch|start|go\\s+to|kholo|khol|chalao|chalu\\s+karo)\\s+(.+)$")
                 .matcher(lower);
         if (!m.matches()) return false;
         String arg = orig(original, m, 1);

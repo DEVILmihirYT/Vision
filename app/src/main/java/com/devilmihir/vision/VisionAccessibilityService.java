@@ -187,8 +187,12 @@ public class VisionAccessibilityService extends AccessibilityService {
                             else if (raw.startsWith(q)) score = 80;
                             else if (q.length() >= 2 && raw.contains(q)) score = 60;
                             if (score > 0) {
+                                // Prefer real buttons/labels over editable fields showing a hint.
+                                boolean editable = false;
+                                try { editable = node.isEditable(); } catch (Throwable ignored) {}
+                                if (editable) score -= 25;
                                 boolean clickable = node.isClickable() || hasClickableAncestor(node);
-                                if (score > bestScore || (score == bestScore && clickable && !bestClickable)) {
+                                if (score > 0 && (score > bestScore || (score == bestScore && clickable && !bestClickable))) {
                                     best = node;
                                     bestScore = score;
                                     bestClickable = clickable;
