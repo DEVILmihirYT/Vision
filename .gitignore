@@ -1,0 +1,12 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+# Downloaded at build time by GitHub Actions; intentionally not committed
+app/src/main/assets/model-en-in/
+dist/
+*.apk
+*.keystore

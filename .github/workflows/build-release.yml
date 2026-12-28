@@ -1,0 +1,99 @@
+name: Build Vision APK
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Install Android platform and build tools
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "platform-tools" > /dev/null
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Download offline Vosk Indian-English model (8 kHz, ~38 MB)
+        run: |
+          set -e
+          mkdir -p app/src/main/assets/model-en-in
+          curl -fL --retry 3 --retry-delay 2 -o /tmp/vosk-en-in.zip https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q /tmp/vosk-en-in.zip -d /tmp/vosk-model
+          cp -r /tmp/vosk-model/vosk-model-small-en-in-0.4/. app/src/main/assets/model-en-in/
+          test -f app/src/main/assets/model-en-in/am/final.mdl
+          test -f app/src/main/assets/model-en-in/conf/mfcc.conf
+          du -sh app/src/main/assets/model-en-in
+
+      - name: Build release APK
+        run: gradle --no-daemon assembleRelease
+
+      - name: Prepare APK
+        run: |
+          set -e
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/Vision-${GITHUB_REF_NAME}.apk"
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vision-APK
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Vision ${{ github.ref_name }}
+          files: dist/Vision-${{ github.ref_name }}.apk
+          generate_release_notes: true
+          body: |
+            ## Vision — voice-controlled Android assistant
+
+            **Download:** `Vision-${{ github.ref_name }}.apk` (arm64-v8a, Android 8.0+)
+
+            ### What it does
+            - First run: record **"Hello Vision, I'm <your name>"** (3 samples). Vision builds a voiceprint and responds only to the enrolled speaker (lightweight on-device check).
+            - Wake word: **"Hey Vision"**. After waking, speak a command. With no enrolled-user voice for **10 seconds**, Vision goes back to sleep and needs "Hey Vision" again.
+            - Foreground service with microphone + wake lock: runs continuously for up to **24 hours**, until you say **"stop vision"** or tap Stop.
+            - Offline speech recognition (Vosk Indian-English model bundled), offline rule commands, optional OpenAI-compatible cloud brain with your own free API key entered in the app (never embedded in the APK).
+            - Phone control via Accessibility: open/launch apps, tap text, type, scroll, read screen, volume, brightness, Wi-Fi/Bluetooth settings, files read/write/edit/delete/listing (with All-files access), calls, SMS, uninstall, power menu, lock screen, torch, media keys, timers/help.
+            - Destructive/outward actions (delete, uninstall, call, SMS, power off/restart) ask for a spoken **yes** confirmation first.
+
+            ### Setup after install
+            1. Open Vision, record enrollment phrase 3 times.
+            2. Tap the permission buttons: Mic + Notifications, Accessibility Service, All files access, Modify settings, Battery optimization, Extra permissions.
+            3. Tap **Start 24h Session**, then say **"Hey Vision"** followed by a command.
+
+            ### Honest limits
+            - Speaker verification is a lightweight MFCC voiceprint, not bank-grade biometrics.
+            - Vision refuses passwords, OTPs, PINs, banking and payments.
+            - OEM battery management can still stop long-running microphone services; disable battery optimization for Vision.
+            - Power off/restart and some settings toggles depend on the phone's Accessibility UI and may need manual confirmation.
+            - No root/Shizuku: silent uninstall and true system reboot are not possible.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,887 @@
+package com.devilmihir.vision;
+
+import android.accessibilityservice.AccessibilityService;
+import android.content.Context;
+import android.content.Intent;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.view.KeyEvent;
+
+import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Rule-based Hinglish/English command parser. Handles common phone actions
+ * fully offline; anything else can optionally go to the user's cloud brain.
+ */
+public final class CommandProcessor {
+    private static final long PENDING_TIMEOUT_MS = 15000L;
+
+    private static final Set<String> YES_WORDS = new HashSet<>(Arrays.asList(
+            "yes", "yeah", "yep", "yup", "haan", "han", "ha", "ji", "ji haan", "ok", "okay",
+            "sure", "confirm", "confirmed", "karo", "kardo", "kro", "bilkul", "sahi", "correct",
+            "right", "affirmative", "y", "haan karo", "kar do", "kardo", "do it", "go ahead",
+            "yes do it", "haan bilkul", "yes please", "please do"));
+
+    private static final Set<String> NO_WORDS = new HashSet<>(Arrays.asList(
+            "no", "nope", "nahi", "nahin", "na", "cancel", "ruko", "mat", "mat karo", "abort",
+            "negative", "n", "stop", "don't", "dont", "do not", "na karo", "cancel it"));
+
+    private static final Pattern SAFETY_BLOCK = Pattern.compile(
+            ".*\\b(password|passcode|pass code|otp|pin|upi|bank|banking|payment|payments|paytm|"
+                    + "phonepe|gpay|google pay|credit card|debit card|cvv|net banking|send money|"
+                    + "transfer money|money transfer|balance check|account number)\\b.*");
+
+    private static final Pattern PATH_HINT = Pattern.compile(
+            ".*(/|\\\\|\\bsdcard\\b|^~|\\bdot\\b|\\.[a-z0-9]{2,5}$|"
+                    + "\\b(file|folder|directory)\\b|"
+                    + "^(download|downloads|documents|dcim|pictures|photos|music|movies|alarms|"
+                    + "ringtones|notifications|podcasts|audiobooks)\\b).*",
+            Pattern.DOTALL);
+
+    private final Context ctx;
+    private final Prefs prefs;
+    private final VisionHost host;
+    private final SpeechOutput speech;
+    private final LlmBrain llm;
+
+    private volatile Runnable pendingAction = null;
+    private volatile long pendingAt = 0L;
+
+    public CommandProcessor(Context ctx, Prefs prefs, VisionHost host, SpeechOutput speech) {
+        this.ctx = ctx.getApplicationContext();
+        this.prefs = prefs;
+        this.host = host;
+        this.speech = speech;
+        this.llm = new LlmBrain(this.ctx, prefs, host, speech);
+    }
+
+    public synchronized boolean hasPendingConfirmation() {
+        if (pendingAction == null) return false;
+        if (SystemClock.elapsedRealtime() - pendingAt > PENDING_TIMEOUT_MS) {
+            pendingAction = null;
+            return false;
+        }
+        return true;
+    }
+
+    public synchronized void clearPending() {
+        pendingAction = null;
+    }
+
+    private synchronized void setPending(Runnable action) {
+        pendingAction = action;
+        pendingAt = SystemClock.elapsedRealtime();
+    }
+
+    private synchronized Runnable takePending() {
+        Runnable r = pendingAction;
+        pendingAction = null;
+        return r;
+    }
+
+    private void confirm(String prompt, Runnable action) {
+        setPending(action);
+        speech.speak(prompt + " Say yes to confirm, or no to cancel.");
+    }
+
+    private void say(PhoneActions.Result r) {
+        speech.speak(r.message);
+    }
+
+    private boolean handleConfirmation(String norm) {
+        Runnable pending;
+        synchronized (this) {
+            if (pendingAction == null) return false;
+            if (SystemClock.elapsedRealtime() - pendingAt > PENDING_TIMEOUT_MS) {
+                pendingAction = null;
+                return false;
+            }
+            pending = pendingAction;
+        }
+        if (YES_WORDS.contains(norm)) {
+            takePending();
+            pending.run();
+            return true;
+        }
+        if (NO_WORDS.contains(norm)) {
+            takePending();
+            speech.speak("Cancelled.");
+            return true;
+        }
+        // User said something else: drop the pending action and process the new command.
+        takePending();
+        return false;
+    }
+
+    /** Entry point. rawText is the speaker-verified transcript (without the wake phrase). */
+    public void process(String rawText) {
+        if (rawText == null) return;
+        final String original = rawText.trim();
+        if (original.isEmpty()) return;
+        final String lower = original.toLowerCase(Locale.ROOT);
+        final String norm = Wake.normalize(original);
+
+        if (handleConfirmation(norm)) return;
+
+        // ---- Session control ----
+        if (isStopSession(norm)) {
+            host.requestStop();
+            return;
+        }
+        if (isSleepCommand(norm)) {
+            host.requestSleep();
+            return;
+        }
+
+        // ---- Safety guard ----
+        if (SAFETY_BLOCK.matcher(norm).matches()) {
+            speech.speak("Sorry, I cannot handle passwords, OTPs, PINs, banking or payments.");
+            return;
+        }
+
+        // ---- Uninstall app (must come before file delete) ----
+        if (handleUninstall(original, lower)) return;
+
+        // ---- Power / restart / lock ----
+        if (handlePowerAndLock(norm)) return;
+
+        // ---- Calls & SMS ----
+        if (handleSms(original, lower)) return;
+        if (handleCall(original, lower)) return;
+
+        // ---- Files ----
+        if (handleFiles(original, lower)) return;
+
+        // ---- Clearing text fields ----
+        if (norm.equals("clear text") || norm.equals("clear the text") || norm.equals("clear field")
+                || norm.equals("clear the field") || norm.equals("clear text field")) {
+            VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+            if (acc == null) {
+                speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+            } else {
+                boolean ok = acc.setTextOnFocused("");
+                speech.speak(ok ? "Cleared the text field." : "I couldn't find a text field.");
+            }
+            return;
+        }
+
+        // ---- Navigation & browser ----
+        if (handleGlobalPanels(norm)) return;
+        if (handleSearchAndWeb(original, lower, norm)) return;
+
+        // ---- Screen reading / tap / type / scroll ----
+        if (handleReadScreen(norm)) return;
+        if (handleScroll(norm)) return;
+        if (handleTap(original, lower)) return;
+        if (handleType(original, lower)) return;
+
+        // ---- Open / launch apps ----
+        if (handleOpenApp(original, lower, norm)) return;
+
+        // ---- Volume / brightness / torch / connectivity / media ----
+        if (handleVolume(norm)) return;
+        if (handleBrightness(norm)) return;
+        if (handleTorch(norm)) return;
+        if (handleConnectivity(norm)) return;
+        if (handleMedia(norm)) return;
+
+        // ---- Small talk / info ----
+        if (handleInfo(norm)) return;
+
+        // ---- Optional cloud brain fallback ----
+        if (llm.isConfigured()) {
+            llm.handle(original);
+        } else {
+            speech.speak("I don't know that command yet. Add a free brain key in Vision settings, or say help.");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Session / power
+    // ---------------------------------------------------------------------
+
+    private static boolean isStopSession(String n) {
+        return n.equals("stop") || n.equals("stop vision") || n.equals("stop listening")
+                || n.equals("stop session") || n.equals("stop working") || n.equals("stop now")
+                || n.equals("shut down vision") || n.equals("turn off vision")
+                || n.equals("band ho jao") || n.equals("band karo vision")
+                || n.equals("exit vision") || n.equals("vision stop")
+                || n.equals("vision band karo") || n.equals("band karo");
+    }
+
+    private static boolean isSleepCommand(String n) {
+        return n.equals("sleep") || n.equals("sleep mode") || n.equals("go to sleep")
+                || n.equals("so jao") || n.equals("so ja") || n.equals("so jao vision")
+                || n.equals("sleep now") || n.equals("rest now");
+    }
+
+    private boolean handlePowerAndLock(String n) {
+        if (n.equals("lock") || n.equals("lock screen") || n.equals("lock the screen")
+                || n.equals("lock phone") || n.equals("lock the phone")
+                || n.equals("screen lock") || n.equals("screen lock karo")
+                || n.equals("phone lock karo")) {
+            say(PhoneActions.lockScreen());
+            return true;
+        }
+        if (n.equals("restart") || n.equals("restart phone") || n.equals("restart the phone")
+                || n.equals("phone restart") || n.equals("phone restart karo")
+                || n.equals("mobile restart") || n.equals("restart mobile")
+                || n.equals("reboot") || n.equals("reboot phone") || n.equals("phone reboot karo")) {
+            confirm("Restart the phone?", () -> say(PhoneActions.powerMenu(true)));
+            return true;
+        }
+        if (n.equals("power off") || n.equals("power off phone") || n.equals("power off the phone")
+                || n.equals("shut down") || n.equals("shut down phone")
+                || n.equals("shut down the phone") || n.equals("phone off")
+                || n.equals("phone off karo") || n.equals("switch off phone")
+                || n.equals("mobile off") || n.equals("mobile off karo")
+                || n.equals("phone band karo") || n.equals("band karo phone")) {
+            confirm("Power off the phone?", () -> say(PhoneActions.powerMenu(false)));
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleUninstall(String original, String lower) {
+        Matcher m = Pattern.compile(
+                "^(?:uninstall|remove|delete)\\s+(?:the\\s+|this\\s+)?app\\s+(.+)$").matcher(lower);
+        if (!m.matches()) {
+            m = Pattern.compile("^uninstall\\s+(.+)$").matcher(lower);
+            if (!m.matches()) return false;
+        }
+        String app = orig(original, m, 1);
+        confirm("Uninstall " + app + "?", () -> say(PhoneActions.uninstallApp(ctx, app)));
+        return true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Calls / SMS
+    // ---------------------------------------------------------------------
+
+    private boolean handleSms(String original, String lower) {
+        Matcher m = Pattern.compile(
+                "^(?:send\\s+)?(?:a\\s+|an\\s+)?(?:message|sms|text)\\s+to\\s+(.+?)\\s+"
+                        + "(?:saying|that|with\\s+(?:the\\s+)?(?:message|text)|message)\\s+(.+)$")
+                .matcher(lower);
+        if (!m.matches()) {
+            m = Pattern.compile(
+                    "^(?:send\\s+)?(?:message|sms|text)\\s+(\\+?[0-9][0-9\\s-]{5,})\\s+(.+)$")
+                    .matcher(lower);
+        }
+        if (!m.matches()) return false;
+        String recipientArg = orig(original, m, 1);
+        String body = orig(original, m, 2);
+        PhoneActions.Contact contact = PhoneActions.resolveRecipient(ctx, recipientArg);
+        if (contact == null) {
+            speech.speak("I couldn't find contact " + recipientArg
+                    + ". Grant contacts permission, or say message followed by a phone number.");
+            return true;
+        }
+        String label = contact.name.equals(contact.number) ? contact.number : contact.name;
+        confirm("Send message to " + label + " saying " + body + "?",
+                () -> say(PhoneActions.sendSms(ctx, contact.number, body)));
+        return true;
+    }
+
+    private boolean handleCall(String original, String lower) {
+        Matcher m = Pattern.compile(
+                "^(?:make\\s+a\\s+call\\s+to|call|dial|phone)\\s+(.+)$").matcher(lower);
+        if (!m.matches()) return false;
+        String targetArg = orig(original, m, 1).replaceAll("\\s+on\\s+whatsapp$", "").trim();
+        if (targetArg.isEmpty()) return false;
+        PhoneActions.Contact contact = PhoneActions.resolveRecipient(ctx, targetArg);
+        if (contact == null) {
+            speech.speak("I couldn't find contact " + targetArg
+                    + ". Grant contacts permission, or say call followed by a phone number.");
+            return true;
+        }
+        String label = contact.name.equals(contact.number) ? contact.number : contact.name;
+        confirm("Call " + label + " at " + contact.number + "?",
+                () -> say(PhoneActions.placeCall(ctx, contact.number)));
+        return true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Files
+    // ---------------------------------------------------------------------
+
+    private static String orig(String original, Matcher m, int group) {
+        try {
+            return original.substring(m.start(group), m.end(group)).trim();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static boolean looksLikePath(String argLower) {
+        String a = argLower.trim();
+        if (a.isEmpty()) return false;
+        return PATH_HINT.matcher(a).matches();
+    }
+
+    private static File resolve(String spokenArg) {
+        return PhoneActions.resolveSpokenPath(spokenArg);
+    }
+
+    private boolean handleFiles(String original, String lower) {
+        Matcher m;
+
+        // read file <path>
+        m = Pattern.compile("^(?:read|show|padho)\\s+(?:the\\s+)?file\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 1));
+            say(PhoneActions.readFile(ctx, f));
+            return true;
+        }
+
+        // read <path-like>
+        m = Pattern.compile("^(?:read|padho)\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            String arg = orig(original, m, 1);
+            if (looksLikePath(arg.toLowerCase(Locale.ROOT))) {
+                File f = resolve(arg);
+                say(PhoneActions.readFile(ctx, f));
+                return true;
+            }
+        }
+
+        // write file <path> with <content>
+        m = Pattern.compile("^(?:write|save)\\s+file\\s+(.+?)\\s+(?:with|containing|saying)\\s+(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 1));
+            String content = orig(original, m, 2);
+            say(PhoneActions.writeFile(ctx, f, content, false));
+            return true;
+        }
+
+        // create file <path> with <content>
+        m = Pattern.compile("^(?:create|make|new)\\s+(?:a\\s+)?file\\s+(.+?)\\s+(?:with|containing|saying)\\s+(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 1));
+            String content = orig(original, m, 2);
+            say(PhoneActions.writeFile(ctx, f, content, false));
+            return true;
+        }
+
+        // create file <path> (empty)
+        m = Pattern.compile("^(?:create|make|new)\\s+(?:a\\s+)?file\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 1));
+            say(PhoneActions.writeFile(ctx, f, "", false));
+            return true;
+        }
+
+        // append <content> to <path>
+        m = Pattern.compile("^(?:append|add)\\s+(.+?)\\s+(?:to|into)\\s+(?:the\\s+)?(?:file\\s+)?(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 2));
+            String content = orig(original, m, 1);
+            say(PhoneActions.writeFile(ctx, f, content, true));
+            return true;
+        }
+
+        // write/save <content> to <path>
+        m = Pattern.compile("^(?:write|save|likho|likh\\s+do)\\s+(.+?)\\s+(?:to|into|in)\\s+(?:the\\s+)?(?:file\\s+)?(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 2));
+            String content = orig(original, m, 1);
+            say(PhoneActions.writeFile(ctx, f, content, false));
+            return true;
+        }
+
+        // edit file <path> replace <old> with <new>
+        m = Pattern.compile("^(?:edit|change)\\s+file\\s+(.+?)\\s+replace\\s+(.+?)\\s+with\\s+(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 1));
+            String oldT = orig(original, m, 2);
+            String newT = orig(original, m, 3);
+            say(PhoneActions.editFile(ctx, f, oldT, newT));
+            return true;
+        }
+
+        // replace <old> with <new> in file <path>
+        m = Pattern.compile("^replace\\s+(.+?)\\s+with\\s+(.+?)\\s+in\\s+file\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 3));
+            String oldT = orig(original, m, 1);
+            String newT = orig(original, m, 2);
+            say(PhoneActions.editFile(ctx, f, oldT, newT));
+            return true;
+        }
+
+        // list files [in <folder>]
+        m = Pattern.compile("^(?:list|show|ls)\\s+(?:the\\s+)?files(?:\\s+(?:in|inside|of|from)\\s+(.+))?$")
+                .matcher(lower);
+        if (m.matches()) {
+            String arg = m.group(1) != null ? orig(original, m, 1) : "";
+            File dir = arg.isEmpty() ? new File("/sdcard") : resolve(arg);
+            say(PhoneActions.listDir(ctx, dir));
+            return true;
+        }
+
+        // list <common folder>
+        m = Pattern.compile("^(?:list|ls|show)\\s+(?:the\\s+)?(?:folder\\s+|files\\s+(?:in\\s+)?)?(download|downloads|documents|dcim|pictures|photos|music|movies|alarms|ringtones|notifications|podcasts|audiobooks|sdcard)(?:\\s+folder)?$")
+                .matcher(lower);
+        if (m.matches()) {
+            String arg = orig(original, m, 1);
+            File dir = arg.equals("sdcard") ? new File("/sdcard") : resolve(arg);
+            say(PhoneActions.listDir(ctx, dir));
+            return true;
+        }
+
+        // create folder <path>
+        m = Pattern.compile("^(?:create|make|new)\\s+(?:a\\s+)?(?:folder|directory|dir)\\s+(.+)$")
+                .matcher(lower);
+        if (!m.matches()) {
+            m = Pattern.compile("^mkdir\\s+(.+)$").matcher(lower);
+        }
+        if (m.matches()) {
+            File f = resolve(orig(original, m, 1));
+            say(PhoneActions.makeDir(ctx, f));
+            return true;
+        }
+
+        // copy <src> to <dst>
+        m = Pattern.compile("^copy\\s+(?:file\\s+)?(.+?)\\s+to\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            File src = resolve(orig(original, m, 1));
+            File dst = resolve(orig(original, m, 2));
+            say(PhoneActions.copyFile(ctx, src, dst));
+            return true;
+        }
+
+        // move/rename <src> to <dst>
+        m = Pattern.compile("^(?:move|rename)\\s+(?:file\\s+)?(.+?)\\s+to\\s+(.+)$").matcher(lower);
+        if (m.matches()) {
+            File src = resolve(orig(original, m, 1));
+            File dst = resolve(orig(original, m, 2));
+            say(PhoneActions.moveFile(ctx, src, dst));
+            return true;
+        }
+
+        // delete <path-like> (needs confirmation)
+        m = Pattern.compile("^(?:delete|remove|hatao|mita|mita\\s+do)\\s+(?:the\\s+)?(?:file\\s+|folder\\s+|directory\\s+)?(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            String arg = orig(original, m, 1);
+            String lowerArg = arg.toLowerCase(Locale.ROOT);
+            boolean hadExplicitKind = lower.matches("^(?:delete|remove|hatao|mita|mita\\s+do)\\s+(?:the\\s+)?(?:file|folder|directory)\\s+.*");
+            if (hadExplicitKind || looksLikePath(lowerArg)) {
+                if (arg.equalsIgnoreCase("text") || arg.startsWith("text ")) return false;
+                File f = resolve(arg);
+                confirm("Delete " + f.getAbsolutePath() + "?",
+                        () -> say(PhoneActions.deleteFile(ctx, f)));
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Global panels / search / web
+    // ---------------------------------------------------------------------
+
+    private boolean handleGlobalPanels(String n) {
+        VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+        if (n.equals("home") || n.equals("go home") || n.equals("home screen")
+                || n.equals("go to home") || n.equals("press home") || n.equals("press the home button")
+                || n.equals("launcher") || n.equals("home kholo")) {
+            globalAction(acc, AccessibilityService.GLOBAL_ACTION_HOME, "Going home.");
+            return true;
+        }
+        if (n.equals("back") || n.equals("go back") || n.equals("back karo") || n.equals("wapas")
+                || n.equals("wapas jao") || n.equals("wapas chalo") || n.equals("press back")
+                || n.equals("press the back button") || n.equals("previous screen")) {
+            globalAction(acc, AccessibilityService.GLOBAL_ACTION_BACK, "Going back.");
+            return true;
+        }
+        if (n.equals("recents") || n.equals("recent apps") || n.equals("recent")
+                || n.equals("show recents") || n.equals("recent apps dikhao")) {
+            globalAction(acc, AccessibilityService.GLOBAL_ACTION_RECENTS, "Opening recent apps.");
+            return true;
+        }
+        if (n.equals("notifications") || n.equals("open notifications") || n.equals("show notifications")
+                || n.equals("notification panel") || n.equals("notification shade")
+                || n.equals("pull down notifications")) {
+            globalAction(acc, AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS, "Opening notifications.");
+            return true;
+        }
+        if (n.equals("quick settings") || n.equals("open quick settings")
+                || n.equals("quick settings panel")) {
+            globalAction(acc, AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS, "Opening quick settings.");
+            return true;
+        }
+        return false;
+    }
+
+    private void globalAction(VisionAccessibilityService acc, int action, String okMessage) {
+        if (acc == null) {
+            speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+            return;
+        }
+        boolean ok = acc.globalAction(action);
+        speech.speak(ok ? okMessage : "I couldn't do that.");
+    }
+
+    private boolean handleSearchAndWeb(String original, String lower, String n) {
+        Matcher m = Pattern.compile("^(?:navigate\\s+to|directions\\s+to|map\\s+of|show\\s+me\\s+on\\s+map)\\s+(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            say(PhoneActions.navigateTo(ctx, orig(original, m, 1)));
+            return true;
+        }
+        m = Pattern.compile("^(?:search\\s+(?:the\\s+)?(?:google|web|internet)\\s+for|search\\s+for|google|search)\\s+(.+)$")
+                .matcher(lower);
+        if (m.matches()) {
+            say(PhoneActions.webSearch(ctx, orig(original, m, 1)));
+            return true;
+        }
+        m = Pattern.compile("^(?:open\\s+(?:website|site|url|link)\\s+|go\\s+to\\s+)(.+)$").matcher(lower);
+        if (m.matches()) {
+            String arg = orig(original, m, 1);
+            String u = spokenUrl(arg);
+            String check = u.toLowerCase(Locale.ROOT);
+            if (check.contains(".") || check.startsWith("http") || check.startsWith("www")) {
+                say(PhoneActions.openUrl(ctx, u));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Converts speech-recognised URLs ("google dot com slash search") to plain URLs. */
+    private static String spokenUrl(String raw) {
+        String u = raw == null ? "" : raw.trim();
+        u = u.replaceAll("(?i)\\s+dot\\s+", ".");
+        u = u.replaceAll("(?i)\\s+slash\\s+", "/");
+        u = u.replaceAll("(?i)\\s+colon\\s+", ":");
+        u = u.replaceAll("\\s*([./:])\\s*", "$1");
+        if (u.startsWith("www.")) u = "https://" + u;
+        return u;
+    }
+
+    // ---------------------------------------------------------------------
+    // Screen read / scroll / tap / type
+    // ---------------------------------------------------------------------
+
+    private boolean handleReadScreen(String n) {
+        if (n.equals("read screen") || n.equals("read the screen") || n.equals("read screen aloud")
+                || n.equals("read what is on screen") || n.equals("read what is on the screen")
+                || n.equals("what is on screen") || n.equals("whats on screen")
+                || n.equals("what is on the screen") || n.equals("whats on the screen")
+                || n.equals("screen padho") || n.equals("padho screen")
+                || n.equals("tell me what is on the screen") || n.equals("screen read karo")) {
+            VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+            if (acc == null) {
+                speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+                return true;
+            }
+            String text = acc.getScreenText();
+            if (text == null || text.isEmpty()) {
+                speech.speak("The screen has no readable text.");
+            } else {
+                if (text.length() > 1200) text = text.substring(0, 1200) + ", and more.";
+                speech.speak("Screen says: " + text);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleScroll(String n) {
+        boolean pageUp = n.equals("page up") || n.equals("previous page");
+        boolean pageDown = n.equals("page down") || n.equals("next page");
+        if (!n.contains("scroll") && !n.contains("skroll") && !n.contains("swipe") && !pageUp && !pageDown) {
+            return false;
+        }
+        if (n.contains("volume") || n.contains("brightness")) return false;
+        String dir = "down";
+        if (n.contains("left") || n.contains("baaye")) dir = "left";
+        else if (n.contains("right") || n.contains("daaye")) dir = "right";
+        else if (n.contains("up") || n.contains("upar") || n.contains("upper") || pageUp) dir = "up";
+        else if (n.contains("down") || n.contains("neeche") || n.contains("niche") || pageDown) dir = "down";
+
+        VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+        if (acc == null) {
+            speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+            return true;
+        }
+        boolean ok = acc.scroll(dir);
+        speech.speak(ok ? ("Scrolled " + dir + ".") : "I couldn't scroll.");
+        return true;
+    }
+
+    private boolean handleTap(String original, String lower) {
+        Matcher m = Pattern.compile("^(?:tap|click|dabao|select|choose|touch)\\s+(.+)$").matcher(lower);
+        if (!m.matches()) {
+            m = Pattern.compile("^press\\s+(.+)$").matcher(lower);
+        }
+        if (!m.matches()) return false;
+        String target = orig(original, m, 1);
+        if (target.equals("enter") || target.equals("the enter key") || target.equals("keyboard enter")) {
+            // Pressing arbitrary keys is not available without an IME; ask the brain or skip.
+            speech.speak("I can't press hardware keys directly. Tap the on-screen button instead.");
+            return true;
+        }
+        VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+        if (acc == null) {
+            speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+            return true;
+        }
+        boolean ok = acc.clickText(target);
+        speech.speak(ok ? ("Tapped " + target + ".") : ("I couldn't find " + target + " on screen."));
+        return true;
+    }
+
+    private boolean handleType(String original, String lower) {
+        Matcher m = Pattern.compile("^(?:type|likho|enter|fill|write)\\s+(.+)$").matcher(lower);
+        if (!m.matches()) return false;
+        // If this looked like a file write, handleFiles already consumed it.
+        String text = orig(original, m, 1);
+        if (text.isEmpty()) return false;
+        VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+        if (acc == null) {
+            speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+            return true;
+        }
+        boolean ok = acc.setTextOnFocused(text);
+        speech.speak(ok ? "Typed." : "I couldn't find a text field on screen.");
+        return true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Open app / URL / settings pages
+    // ---------------------------------------------------------------------
+
+    private boolean handleOpenApp(String original, String lower, String n) {
+        Matcher m = Pattern.compile("^(?:open|launch|start|kholo|khol|chalao|chalu\\s+karo)\\s+(.+)$")
+                .matcher(lower);
+        if (!m.matches()) return false;
+        String arg = orig(original, m, 1);
+        String argN = Wake.normalize(arg);
+        if (argN.isEmpty()) return false;
+
+        if (argN.equals("wifi settings") || argN.equals("wi fi settings") || argN.equals("wifi")) {
+            openSettings(Settings.ACTION_WIFI_SETTINGS, "Opening Wi-Fi settings.");
+            return true;
+        }
+        if (argN.equals("bluetooth settings") || argN.equals("bluetooth")) {
+            openSettings(Settings.ACTION_BLUETOOTH_SETTINGS, "Opening Bluetooth settings.");
+            return true;
+        }
+        if (argN.equals("settings")) {
+            say(PhoneActions.launchApp(ctx, "settings"));
+            return true;
+        }
+        // URL-like argument ("open google.com" or "open google dot com")
+        String maybeUrl = spokenUrl(arg);
+        String check = maybeUrl.toLowerCase(Locale.ROOT);
+        boolean looksUrl = arg.contains(".") || argN.contains(" dot ")
+                || check.startsWith("http") || check.startsWith("www.");
+        if (looksUrl && !argN.endsWith(" settings") && !maybeUrl.contains(" ")) {
+            say(PhoneActions.openUrl(ctx, maybeUrl));
+            return true;
+        }
+        PhoneActions.Result r = PhoneActions.launchApp(ctx, arg);
+        if (!r.ok && r.message.startsWith("I couldn't find an app") && llm.isConfigured()) {
+            llm.handle(original);
+        } else {
+            say(r);
+        }
+        return true;
+    }
+
+    private void openSettings(String action, String okMessage) {
+        try {
+            Intent i = new Intent(action);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            speech.speak(okMessage);
+        } catch (Throwable t) {
+            speech.speak("I couldn't open that settings page.");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Volume / brightness / torch / connectivity / media
+    // ---------------------------------------------------------------------
+
+    private boolean handleVolume(String n) {
+        Matcher m = Pattern.compile("^(?:set\\s+)?volume(?:\\s+to)?\\s+(\\d{1,3})(?:\\s*percent|\\s*%)?$")
+                .matcher(n);
+        if (m.matches()) {
+            say(PhoneActions.setVolumePercent(ctx, Integer.parseInt(m.group(1))));
+            return true;
+        }
+        if (n.equals("mute") || n.equals("mute volume") || n.equals("volume mute")
+                || n.equals("mute karo") || n.equals("silence phone")) {
+            say(PhoneActions.mute(ctx, true));
+            return true;
+        }
+        if (n.equals("unmute") || n.equals("unmute volume") || n.equals("volume unmute")
+                || n.equals("unmute karo")) {
+            say(PhoneActions.mute(ctx, false));
+            return true;
+        }
+        if (n.equals("max volume") || n.equals("full volume") || n.equals("volume full")
+                || n.equals("volume max")) {
+            say(PhoneActions.setVolumePercent(ctx, 100));
+            return true;
+        }
+        if (n.equals("half volume")) {
+            say(PhoneActions.setVolumePercent(ctx, 50));
+            return true;
+        }
+        if (n.equals("volume up") || n.equals("increase volume") || n.equals("volume badhao")
+                || n.equals("volume up karo") || n.equals("louder") || n.equals("sound up")
+                || n.equals("volume high karo")) {
+            say(PhoneActions.adjustVolume(ctx, true, 2));
+            return true;
+        }
+        if (n.equals("volume down") || n.equals("decrease volume") || n.equals("volume kam karo")
+                || n.equals("volume down karo") || n.equals("quieter") || n.equals("sound down")
+                || n.equals("volume low karo")) {
+            say(PhoneActions.adjustVolume(ctx, false, 2));
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleBrightness(String n) {
+        Matcher m = Pattern.compile("^(?:set\\s+)?(?:screen\\s+)?brightness(?:\\s+to)?\\s+(\\d{1,3})(?:\\s*percent|\\s*%)?$")
+                .matcher(n);
+        if (m.matches()) {
+            say(PhoneActions.setBrightnessPercent(ctx, Integer.parseInt(m.group(1))));
+            return true;
+        }
+        if (n.equals("brightness up") || n.equals("increase brightness") || n.equals("brightness badhao")
+                || n.equals("brighter") || n.equals("screen bright karo") || n.equals("brightness high karo")) {
+            say(PhoneActions.adjustBrightness(ctx, 15));
+            return true;
+        }
+        if (n.equals("brightness down") || n.equals("decrease brightness") || n.equals("brightness kam karo")
+                || n.equals("dim screen") || n.equals("dimmer") || n.equals("brightness low karo")) {
+            say(PhoneActions.adjustBrightness(ctx, -15));
+            return true;
+        }
+        if (n.equals("full brightness") || n.equals("max brightness")) {
+            say(PhoneActions.setBrightnessPercent(ctx, 100));
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleTorch(String n) {
+        if (n.equals("flashlight off") || n.equals("torch off") || n.equals("light off")
+                || n.equals("flashlight band karo") || n.equals("torch band karo")
+                || n.equals("turn off flashlight") || n.equals("turn off torch")) {
+            say(PhoneActions.setTorch(ctx, false));
+            return true;
+        }
+        if (n.equals("flashlight on") || n.equals("torch on") || n.equals("light on")
+                || n.equals("flashlight chalu karo") || n.equals("torch chalu karo")
+                || n.equals("turn on flashlight") || n.equals("turn on torch")) {
+            say(PhoneActions.setTorch(ctx, true));
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleConnectivity(String n) {
+        boolean on = n.contains(" on") || n.endsWith(" on") || n.contains("chalu") || n.contains("enable")
+                || n.contains("start");
+        boolean off = n.contains(" off") || n.endsWith(" off") || n.contains("band") || n.contains("disable")
+                || n.contains("stop");
+        boolean mentionsWifi = n.contains("wifi") || n.contains("wi fi");
+        boolean mentionsBt = n.contains("bluetooth");
+        if (mentionsWifi && (on || off) && !n.contains("settings")) {
+            say(PhoneActions.toggleWifi(ctx, on && !off));
+            return true;
+        }
+        if (mentionsBt && (on || off) && !n.contains("settings")) {
+            say(PhoneActions.toggleBluetooth(ctx, on && !off));
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleMedia(String n) {
+        if (n.equals("play music") || n.equals("play song") || n.equals("resume music")
+                || n.equals("music play karo") || n.equals("play song on music")) {
+            say(PhoneActions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY));
+            return true;
+        }
+        if (n.equals("pause") || n.equals("pause music") || n.equals("pause song")
+                || n.equals("pause karo") || n.equals("music pause karo")) {
+            say(PhoneActions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PAUSE));
+            return true;
+        }
+        if (n.equals("play pause") || n.equals("toggle music")) {
+            say(PhoneActions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE));
+            return true;
+        }
+        if (n.equals("next song") || n.equals("next track") || n.equals("next music")
+                || n.equals("next")) {
+            say(PhoneActions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_NEXT));
+            return true;
+        }
+        if (n.equals("previous song") || n.equals("previous track") || n.equals("previous music")
+                || n.equals("previous")) {
+            say(PhoneActions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_PREVIOUS));
+            return true;
+        }
+        if (n.equals("stop music") || n.equals("stop song")) {
+            say(PhoneActions.mediaKey(ctx, KeyEvent.KEYCODE_MEDIA_STOP));
+            return true;
+        }
+        return false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Info / small talk / help
+    // ---------------------------------------------------------------------
+
+    private boolean handleInfo(String n) {
+        if (n.equals("help") || n.equals("what can you do") || n.equals("what can you do for me")
+                || n.equals("commands") || n.equals("features") || n.equals("kya kar sakte ho")
+                || n.equals("tum kya kar sakte ho")) {
+            speech.speak("I can open apps, tap and type, scroll, read the screen, change volume, "
+                    + "brightness, torch, Wi-Fi and Bluetooth, control music, lock the phone, "
+                    + "manage files, call, text, uninstall apps, and use the power menu. "
+                    + "Add a free brain key in settings for open-ended requests.");
+            return true;
+        }
+        if (n.equals("time") || n.equals("what time is it") || n.equals("whats the time")
+                || n.equals("current time") || n.equals("samay kya hai") || n.equals("kitne baje hai")) {
+            String t = new SimpleDateFormat("h:mm a", Locale.US).format(new Date());
+            speech.speak("It is " + t + ".");
+            return true;
+        }
+        if (n.equals("date") || n.equals("whats the date") || n.equals("todays date")
+                || n.equals("what is the date") || n.equals("aaj ki date")) {
+            String d = new SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US).format(new Date());
+            speech.speak("Today is " + d + ".");
+            return true;
+        }
+        if (n.equals("battery") || n.equals("battery percentage") || n.equals("battery status")
+                || n.equals("battery level") || n.equals("how much battery")) {
+            say(PhoneActions.batteryStatus(ctx));
+            return true;
+        }
+        return false;
+    }
+}

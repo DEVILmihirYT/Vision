@@ -1,0 +1,45 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.devilmihir.vision'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.devilmihir.vision"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0"
+
+        // The phone build ships arm64-v8a native libraries (Vosk + JNA).
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            // Signed with the CI debug key so the APK is directly installable.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    // Offline speech recognition engine (also pulls JNA aar transitively).
+    implementation 'com.alphacephei:vosk-android:0.3.47'
+}

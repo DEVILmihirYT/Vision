@@ -1,0 +1,96 @@
+package com.devilmihir.vision;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+/** Local-only preferences for Vision. Nothing here ever leaves the phone. */
+public final class Prefs {
+    private static final String FILE = "vision_prefs";
+
+    public static final String DEFAULT_LLM_URL =
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+    public static final String DEFAULT_LLM_MODEL = "gemini-3.5-flash-lite";
+
+    private final SharedPreferences sp;
+
+    public Prefs(Context ctx) {
+        sp = ctx.getApplicationContext().getSharedPreferences(FILE, Context.MODE_PRIVATE);
+    }
+
+    // ---- Enrollment / voiceprint ----
+    public String getName() { return sp.getString("name", ""); }
+
+    public String getVoiceprint() { return sp.getString("voiceprint", ""); }
+
+    public float getThreshold() { return sp.getFloat("threshold", 0.82f); }
+
+    public boolean isEnrolled() { return !getVoiceprint().isEmpty(); }
+
+    public void saveVoiceprint(String name, String encodedVector, float threshold) {
+        sp.edit()
+                .putString("name", name)
+                .putString("voiceprint", encodedVector)
+                .putFloat("threshold", threshold)
+                .putLong("enrolledAt", System.currentTimeMillis())
+                .apply();
+    }
+
+    // ---- Optional cloud brain (OpenAI-compatible) ----
+    public boolean isLlmEnabled() { return sp.getBoolean("llmEnabled", false); }
+
+    public String getLlmKey() { return sp.getString("llmKey", ""); }
+
+    public String getLlmUrl() {
+        String u = sp.getString("llmUrl", DEFAULT_LLM_URL);
+        return u == null || u.trim().isEmpty() ? DEFAULT_LLM_URL : u.trim();
+    }
+
+    public String getLlmModel() {
+        String m = sp.getString("llmModel", DEFAULT_LLM_MODEL);
+        return m == null || m.trim().isEmpty() ? DEFAULT_LLM_MODEL : m.trim();
+    }
+
+    public void saveLlm(boolean enabled, String key, String url, String model) {
+        sp.edit()
+                .putBoolean("llmEnabled", enabled)
+                .putString("llmKey", key == null ? "" : key.trim())
+                .putString("llmUrl", url == null ? "" : url.trim())
+                .putString("llmModel", model == null ? "" : model.trim())
+                .apply();
+    }
+
+    public boolean hasUsableLlm() {
+        return isLlmEnabled() && !getLlmKey().isEmpty();
+    }
+
+    // ---- Runtime status (written by VisionService, read by MainActivity) ----
+    public boolean isRunning() { return sp.getBoolean("running", false); }
+
+    public void setRunning(boolean value) { sp.edit().putBoolean("running", value).apply(); }
+
+    public boolean isSleeping() { return sp.getBoolean("sleeping", true); }
+
+    public void setSleeping(boolean value) { sp.edit().putBoolean("sleeping", value).apply(); }
+
+    public long getSessionStart() { return sp.getLong("sessionStart", 0L); }
+
+    public void setSessionStart(long ms) { sp.edit().putLong("sessionStart", ms).apply(); }
+
+    public float getLastScore() { return sp.getFloat("lastScore", -1f); }
+
+    public void setLastScore(float score) { sp.edit().putFloat("lastScore", score).apply(); }
+
+    public long getLastHeard() { return sp.getLong("lastHeard", 0L); }
+
+    public void setLastHeard(long ms) { sp.edit().putLong("lastHeard", ms).apply(); }
+
+    public String getLastError() { return sp.getString("lastError", ""); }
+
+    public void setLastError(String message) {
+        sp.edit().putString("lastError", message == null ? "" : message).apply();
+    }
+
+    public boolean isModelReady() { return sp.getBoolean("modelReady", false); }
+
+    public void setModelReady(boolean value) { sp.edit().putBoolean("modelReady", value).apply(); }
+}

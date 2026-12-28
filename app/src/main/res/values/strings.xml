@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vision</string>
+    <string name="accessibility_label">Vision phone control</string>
+    <string name="accessibility_description">Lets Vision tap, type, scroll, read the screen and manage apps on your command.</string>
+</resources>
