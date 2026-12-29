@@ -86,27 +86,30 @@ jobs:
 
             **Download:** `Vision-${{ github.ref_name }}.apk` (arm64-v8a, Android 8.0+)
 
-            ### What it does
-            - **New Vision Portal logo & brand palette:** violet/magenta/cyan plasma-ring icon with adaptive icon, monochrome themed icon, matching in-app header logo and violet/indigo UI accents.
+            ### What's new in v1.3.0
+            - **Floating Vision orb:** a live plasma-ring version of the Vision Portal logo appears for questions/conversation over a blurred + darkened background (real blur on Android 12+). The ring **waves with your live mic level** while listening and animates while thinking/speaking. Pure phone actions stay **completely silent and show no orb**.
+            - **Corner orb in apps & games:** when another app/game is in front, the orb shrinks to a small top-right corner orb and the background stays usable. It switches modes live as the foreground app changes.
+            - **Barge-in:** start speaking while Vision is answering — it stops its own voice, cancels the in-flight brain stream, listens to your new sentence and answers that.
+            - **More reliable wake + full sentences:** short wake chime (no "Yes?"), extra Vosk wake variants ("Vision", "Hey Vision", "visio", "wision"...), one-time relaxed wake threshold, partial-based wake, and a no-final safety net that promotes a settled partial to a full sentence.
+            - **Faster, natural replies:** the Colab proxy now passes SSE chunks through live and Vision speaks the streamed `say` sentence-by-sentence in bilingual Hindi/English; low reasoning effort + fast fallback.
+            - **Dark cosmic UI:** dark violet gradient dashboard, glassy cards, violet/cyan accents — the existing **Vision Portal** logo is unchanged.
             - First run: say **"Hello" 3 times**. Vision builds a voiceprint and responds only to the enrolled speaker (lightweight on-device check).
-            - Wake word: **"Vision"** (no "Hey" needed). After waking, speak a command. With no enrolled-user voice for **10 seconds**, Vision goes back to sleep and needs "Vision" again.
+            - Wake word: **"Vision"** (or "Hey Vision"). With no enrolled-user voice for **10 seconds**, Vision goes back to sleep silently and needs "Vision" again.
             - Foreground service with microphone + wake lock: runs continuously for up to **24 hours**, until you say **"stop vision"** or tap Stop. Delayed/waiting tasks are built in (no setting): for example, **"10 seconds baad photo kheencho"** — up to 24 hours while the session remains alive.
             - Offline speech recognition (Vosk Indian-English model bundled), offline rule commands, optional OpenAI-compatible cloud brain with your own free API key or a Colab discovery URL entered in the app (never embedded in the APK).
-            - Optional free Colab GPT-OSS 20B brain: paste the notebook's Discovery JSON URL, Vision auto-fetches the endpoint/key, auto-refreshes on changes, and falls back quickly to your direct key (e.g. free Gemini) if Colab is offline. The app never depends on Colab. Natural bilingual Hindi/English TTS prefers Google's high-quality Indian voices and switchable Hindi/English segments.
-            - Obscura browser + internet access: the core Colab server can run Obscura for JavaScript-aware fetch/search/page reading, with direct DuckDuckGo Lite and HTTPS fallback on the phone.
-            - Saved mobile PIN unlock: PIN encrypted with Android Keystore; say **"unlock phone"** / **"pin dalo"** on the lock screen.
-            - One-time secret typing: focus a field and say **"type otp 123456"** or **"type password ..."** — typed once, never stored, spoken, logged or sent to the AI. Banking/payments/card actions are still refused.
-            - Phone control via Accessibility: open/launch apps, tap text, type, scroll, read screen, volume, brightness, Wi-Fi/Bluetooth settings, files read/write/edit/delete/listing (with All-files access), calls, SMS, uninstall, power menu, lock/unlock screen, torch, media keys, front/back photo capture, timers/help.
-            - Destructive/outward actions (delete, uninstall, call, SMS, power off/restart) ask for a spoken **yes** confirmation first.
+            - Optional free Colab GPT-OSS 20B brain: Discovery JSON auto-refresh + fallback to your direct key (e.g. free Gemini). Obscura browser + internet access on the Colab core, with direct DuckDuckGo Lite/HTTPS fallback on the phone.
+            - Saved mobile PIN unlock (Keystore-encrypted) and one-time OTP/password typing (never stored, spoken, logged or sent to the AI). Banking/payments/card actions remain refused.
+            - Phone control via Accessibility: apps, tap/type/scroll/read screen, volume, brightness, Wi-Fi/Bluetooth settings, files, calls, SMS, uninstall, power menu, lock/unlock, torch, media keys, camera, timers/help; destructive/outward actions ask for spoken **yes** first.
 
             ### Setup after install
             1. Open Vision and say **"Hello" 3 times** for voice enrollment.
-            2. Tap the permission buttons: Mic + Notifications, Accessibility Service, All files access, Modify settings, Battery optimization, Extra permissions.
+            2. Tap the permission buttons: Mic + Notifications, Accessibility Service, All files access, **Display Over Other Apps (orb)**, Modify settings, Battery optimization, Extra permissions.
             3. (Optional) Save your numeric lock-screen PIN in section 3 (encrypted on phone), and paste your Colab Discovery JSON URL and/or free fallback API key in section 5.
             4. Tap **Start 24h Session**, then say **"Vision"** followed by a command.
 
             ### Honest limits
             - Speaker verification is a lightweight MFCC voiceprint, not bank-grade biometrics.
+            - The orb needs "Display over other apps"; real blur needs Android 12+ (older phones get a dark scrim); corner mode uses Accessibility to detect the foreground app.
             - Colab auto-reconnect is best-effort: keep the Colab tab open; a fully reclaimed free Colab VM must be restarted with Run all (Vision then auto-discovers the new endpoint). Free Colab limits apply.
             - PIN unlock / one-time typing depend on Accessibility and the phone's UI; speech recognition may mishear digits or symbols. Banking, payments, UPI and card details remain refused.
             - OEM battery management can still stop long-running microphone services; disable battery optimization for Vision.

@@ -3,20 +3,23 @@
 **Vision** is a voice-controlled Android assistant that answers only to its enrolled speaker.
 
 - 🎙️ **First-run enrollment:** say **"Hello" three times**. Vision builds a voiceprint on the phone and checks every wake word / command against it.
-- 🌙 **Wake & sleep:** wake with **"Vision"** — no "Hey" needed. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** and needs **"Vision"** again.
+- 🌙 **Wake & sleep:** wake with **"Vision"** (or **"Hey Vision"**) — Vision replies with a short chime, no "Yes?" speech. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** silently. Wake variants ("visio", "wision", etc.) and a relaxed one-time threshold migration make wake more reliable; Vosk partial results are used so a sentence does not need a perfect final pause.
+- 🎨 **Vision orb (v1.3.0):** for questions/conversation the **Vision Portal plasma-ring orb** floats over the screen and blurs/darkens the background (Android 12+ real blur). The ring waves with your live mic level while listening and animates while thinking/speaking. Pure phone actions stay completely silent and show **no orb**. When you are inside another app or game, the orb shrinks into a small **corner orb** so you can keep using the app while talking.
+- 🛑 **Barge-in:** while Vision is answering you, just start speaking — it stops its own voice immediately, listens to your new sentence and replies to that instead.
 - ⏱️ **Up to 24 hours:** runs as a foreground service with microphone + wake lock for up to 24 hours or until you say **"stop vision"** (or tap Stop). Delayed/waiting tasks are built in (no setting) and can run up to the 24-hour session limit.
-- 📴 **Offline speech:** bundled **Vosk** Indian-English model (8 kHz) — no internet needed for wake word, enrollment or built-in commands.
-- 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use a self-hosted **GPT-OSS 20B Colab brain** (auto-discovery, auto-refresh) and/or any OpenAI-compatible endpoint with a **free API key you enter in the app**. Vision never depends on Colab — without it, offline rules + your fallback key still work.
+- 📴 **Offline speech:** bundled **Vosk** Indian-English model (8 kHz) — no internet needed for wake word, enrollment or built-in commands. A no-final safety net treats a settled partial as the full sentence after ~1.8 s, so long sentences are heard even when Vosk never emits a final result.
+- 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use a self-hosted **GPT-OSS 20B Colab brain** (auto-discovery, auto-refresh, live SSE streaming pass-through) and/or any OpenAI-compatible endpoint with a **free API key you enter in the app**. Vision never depends on Colab — without it, offline rules + your fallback key still work.
 - 🔐 **Saved mobile PIN unlock + one-time secrets:** save your numeric phone PIN encrypted with Android Keystore and say **"unlock phone"** on the lock screen. For a bank OTP/password, tap the field and say **"type otp 123456"** or **"type password ..."** — Vision types it once and never stores, speaks, logs or sends it to any AI.
 - 📱 **Phone control:** open/launch apps, tap text, type, scroll, read the screen, volume, brightness, torch, Wi-Fi/Bluetooth settings, media keys, calls, SMS, uninstall, power menu, lock/unlock screen, front/back photo capture, scheduled tasks, internet search/browser access, and file read/write/edit/delete/list/copy/move (with All-files access).
 - 🎨 **New identity:** the **Vision Portal** app icon — a glowing violet → magenta → cyan plasma ring with a particle orb, adaptive icon (API 26+), themed monochrome icon, and matching in-app header logo and violet/indigo theme.
-- ⚡ **Snappy replies:** low-reasoning GPT-OSS settings, short timeouts, cached Colab endpoint with quick fallback to Gemini so a dead Colab tunnel doesn't stall commands.
+- ⚡ **Snappy replies:** low-reasoning GPT-OSS settings, short timeouts, cached Colab endpoint with quick fallback to Gemini so a dead Colab tunnel doesn't stall commands, and sentence-by-sentence streaming TTS that starts speaking as soon as the first words arrive.
+- 🌌 **Dark cosmic UI (v1.3.0):** the Vision dashboard has a dark violet gradient theme, glassy cards and violet/cyan accents while keeping the existing **Vision Portal** logo unchanged.
 
 ## Download
 
 Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/releases/latest)**:
 
-- `Vision-v1.1.1.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. (Includes the new Vision Portal app icon and brand colors.)
+- `Vision-v1.3.0.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. Adds the floating Vision orb with background blur and live waves, corner mode inside apps/games, barge-in, silent pure actions, more reliable wake/full-sentence capture, streaming replies and the dark cosmic UI (same Vision Portal logo).
 - Minimum tested target: Android 15 (moto g35 5G class device).
 
 ## First-time setup
@@ -31,6 +34,7 @@ Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/rel
    - **Enable Accessibility Service** → find **Vision phone control** and turn it on
    - **Grant All Files Access** → allow "manage all files"
    - **Grant Contacts / SMS / Call / Camera** (needed for calls, SMS, contacts, torch)
+   - **Allow Display Over Other Apps** (required for the floating Vision orb + background blur)
    - **Allow Modify System Settings** (needed for brightness)
    - **Disable Battery Optimization** → Allow (keeps the 24h mic session alive)
 5. **Section 3 — Mobile PIN:** enter your lock-screen numeric PIN (4–10 digits) and tap **Save PIN (encrypted on this phone)**. It is encrypted with Android Keystore and stored only on this phone.
@@ -42,18 +46,25 @@ Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/rel
 
 ```
 You:  "Vision"
-Vision: "Yes?"
+Vision: (short chime — no "Yes?", orb stays hidden)
 You:  "Open YouTube"
-Vision: "Opening YouTube."
+Vision: (opens YouTube silently — pure actions have no speech and no orb)
 ...  (no user voice for 10 seconds)
-Vision: "Going to sleep."
+Vision: (silently goes back to sleep)
 
 You:  "Vision, open WhatsApp"          ← wake + command in one breath works too
 You:  "Tap Search"
 You:  "Type best biryani near me"
 You:  "Scroll down"
-You:  "Read screen"
+You:  "Read screen"                    ← informational answer: orb + speech
 You:  "Stop vision"                     ← ends the 24h session
+
+You:  "Vision, what is a black hole?"  ← conversation: full orb + blurred background, waves while listening/speaking
+Vision: "Black hole ek aisa area hai jahan gravity itni strong hai ki roshni bhi bahar nahi nikal sakti..."
+You:  "wait, explain in simple words" ← barge-in: Vision stops mid-answer and replies to the new question
+
+While playing a game/app:
+You:  "Vision, what does this icon mean?" ← small corner orb, game stays usable, background not blurred
 ```
 
 While sleeping, anything other than the wake word (or the wake word spoken by someone whose voiceprint does not match) is ignored. Every command while awake is also speaker-verified. With no verified user voice for 10 seconds Vision returns to sleep mode; it only wakes again on **"Vision"**.
@@ -99,9 +110,11 @@ A ready Colab notebook **`Vision_GPT_OSS_20B_Server.ipynb`** (in the user's Goog
 3. In Vision → section 5, paste **only the Discovery JSON URL** into **Colab discovery JSON URL**, tap **Save brain settings**, then **Refresh Colab discovery now** (or just ask a question — Vision fetches it automatically).
 4. **Leave the notebook tab open** on Wi-Fi + charger. Its last cell keeps the runtime busy and installs a JS auto-reconnect helper that re-clicks Connect/Reconnect dialogs every 30 s. A background watchdog keeps Ollama, the proxy and the tunnel alive and republishes the discovery JSON whenever the tunnel URL changes.
 
+**Streaming:** the proxy passes OpenAI-style SSE chunks through live, and Vision speaks the `say` field sentence-by-sentence as it streams, so the first words start within about a second instead of waiting for the whole reply.
+
 **Auto-connect & failover in Vision:** Vision caches the discovered endpoint/key for 3 minutes, re-reads the discovery JSON when stale or when a request fails, retries once if the tunnel URL/key actually changed, and otherwise falls back quickly to your direct endpoint (e.g. Gemini). After a Colab failure, the next 45 seconds prefer the fallback so voice replies stay fast. If the notebook is restarted and prints a new tunnel URL, Vision picks it up automatically from the same Discovery JSON URL.
 
-**Honest limits:** a free Colab VM can still be reclaimed (max ~12 h session, idle/usage limits, or if the tab is closed/backgrounded aggressively). The Android app cannot start a dead Colab VM on its own (that needs browser + Google login) — open the notebook and **Run all** again; Vision then auto-fetches the new endpoint. The discovery bin on jsonstorage expires after 30 days without a write (each heartbeat/restart extends it). The notebook embeds the write key for that discovery bin — **do not share the notebook publicly**; make your own bin/key if you fork it. GPT-OSS responses are non-streamed; simple replies took ~1.4 s and multi-action commands ~5 s in local tests, plus network/TTS latency. Keep the tab open for the VM to stay alive.
+**Honest limits:** a free Colab VM can still be reclaimed (max ~12 h session, idle/usage limits, or if the tab is closed/backgrounded aggressively). The Android app cannot start a dead Colab VM on its own (that needs browser + Google login) — open the notebook and **Run all** again; Vision then auto-fetches the new endpoint. The discovery bin on jsonstorage expires after 30 days without a write (each heartbeat/restart extends it). The notebook embeds the write key for that discovery bin — **do not share the notebook publicly**; make your own bin/key if you fork it. Streaming keeps perceived latency low; simple replies still need the model's first tokens (~1–2 s) plus network/TTS latency. Keep the tab open for the VM to stay alive.
 
 ### B. Free fallback API key (recommended so Vision still answers if Colab stops)
 
@@ -122,15 +135,16 @@ A ready Colab notebook **`Vision_GPT_OSS_20B_Server.ipynb`** (in the user's Goog
 | Keystore-encrypted phone PIN storage (AES-GCM) | `SecretStore.java` |
 | 24h foreground service, 10s sleep state machine, speaker gate, Vosk loop | `VisionService.java` |
 | Wake-word variants & stripping | `Wake.java` |
+| Floating Vision orb (full/corner, blur, mic waves, auto-mode) | `OrbOverlay.java` |
 | MFCC + delta voiceprint (48-D cosine) | `VoicePrint.java` |
 | Accessibility actions (tap text, type, scroll, read screen, switches, dialogs, lock-screen PIN, one-time secret typing) | `VisionAccessibilityService.java` |
 | Apps, files, volume, brightness, torch, SMS, calls, power, uninstall, PIN unlock, one-time secret typing | `PhoneActions.java` |
 | Offline Hinglish/English command rules + confirmations | `CommandProcessor.java` |
 | Optional OpenAI-compatible 2-round agent loop + Colab discovery/auto-refresh/failover | `LlmBrain.java` |
-| Android TTS with self-echo mute | `SpeechOutput.java` |
+| Android TTS with bilingual voices, streaming queue, barge-in cancel | `SpeechOutput.java` |
 | Bundled Vosk model extraction | `VoskModelManager.java` |
 
-**Audio pipeline:** `AudioRecord 16 kHz mono → ring buffer (8 s) → 2:1 downsample to 8 kHz → Vosk (8 kHz Indian-English model)`. The ring buffer feeds the MFCC voiceprint only after Vosk produces a partial/final transcript. TTS playback mutes and resets the recognizer so Vision never triggers on its own voice.
+**Audio pipeline:** `AudioRecord 16 kHz mono → ring buffer (8 s) → 2:1 downsample to 8 kHz → Vosk (8 kHz Indian-English model)`. The ring buffer feeds the MFCC voiceprint only after Vosk produces a partial/final transcript. While TTS speaks, the mic stays open just for verified barge-in (the enrolled voiceprint pauses TTS and cancels the in-flight brain stream); after speech/reset the recognizer is cleared so Vision never triggers on its own voice. A settled partial (no final from Vosk) is promoted to a full sentence after ~1.8 s (normal) or ~0.9 s (barge-in).
 
 **24h cap:** `SESSION_MAX_MS = 24h`, tracked monotonically (`SystemClock.elapsedRealtime`) and stopped automatically. Stop also happens on `"stop vision"`, the notification **Stop Vision** action, or the in-app Stop button.
 
@@ -147,7 +161,7 @@ Local build (if you have the Android SDK): run the same model download step, the
 
 ## Honest limitations
 
-- **Voiceprint is lightweight, not bank-grade.** It is an MFCC mean/std/delta cosine similarity with a threshold calibrated from your 3 enrollment samples (0.68–0.85). Same-speaker commands in a new tone or noisy place may occasionally be rejected; a very similar voice may occasionally pass. Re-enroll in your normal speaking environment and use **Test my voice** to check. Do not rely on it as a security boundary for sensitive data — especially since the saved PIN can be unlocked by a verified-sounding voice command.
+- **Voiceprint is lightweight, not bank-grade.** It is an MFCC mean/std/delta cosine similarity with a threshold calibrated from your 3 enrollment samples (0.62–0.78). Same-speaker commands in a new tone or noisy place may occasionally be rejected; a very similar voice may occasionally pass. Re-enroll in your normal speaking environment and use **Test my voice** to check. Do not rely on it as a security boundary for sensitive data — especially since the saved PIN can be unlocked by a verified-sounding voice command.
 - **24h continuous mic is subject to Android/OEM limits.** It uses a foreground service with type `microphone`, a partial wake lock, and battery-optimization exemption, but aggressive OEM battery savers or Android background restrictions can still kill it. Keep the notification visible and disable battery optimization for Vision.
 - **Colab auto-reconnect is best-effort.** The notebook's JS helper only works while the Colab tab stays open in a browser; a fully reclaimed free Colab VM must be started again with **Run all** (Vision then picks up the new endpoint from the discovery JSON automatically). Free Colab limits (~12 h max session, GPU quota/idle reclaim) apply and are outside Vision's control. The app itself has no Colab dependency.
 - **PIN unlock & one-time secret typing depend on Accessibility and the phone's UI.** Stock Android/Pixel-style lock-screen PIN pads and most EditText fields work; some OEM lock screens or custom banking keyboards may not expose nodes or may block `ACTION_SET_TEXT`. Speech recognition may mishear digits/letters (especially symbols), so check the field. The PIN is Keystore-encrypted at rest, but the app decrypts it when a speaker-verified "unlock phone" command runs.
@@ -155,7 +169,8 @@ Local build (if you have the Android SDK): run the same model download step, the
 - **Background app launching** relies on the AccessibilityService (system-bound service exemption). If Accessibility is off, opening apps/URLs from the background may be blocked.
 - **Power off/restart & Wi-Fi/Bluetooth toggles** open the system power/settings UI and try to tap the right control via Accessibility. On some OEM skins you may need to confirm manually. Without root/Shizuku, a true silent reboot or silent uninstall is not possible.
 - **Recognition accuracy** depends on the small Indian-English Vosk model; it is best for English/Hinglish command words. Pure Hindi or heavy accents may be misrecognized; the optional cloud brain can recover open-ended requests when online.
-- **Free brain limits:** free-tier keys have rate limits; Vision reports a friendly message if rejected/limited. GPT-OSS 20B on a free T4 is much slower than cloud Gemini; simple JSON voice replies measured ~1.4 s and complex multi-action commands ~5 s before network/TTS.
+- **Free brain limits:** free-tier keys have rate limits; Vision reports a friendly message if rejected/limited. GPT-OSS 20B on a free T4 is slower than cloud Gemini; streaming hides some of that, but complex multi-action commands still take a few seconds.
+- **Orb/blur limits:** the floating orb needs the "Display over other apps" permission. True background blur needs Android 12+; on older phones Vision falls back to a dark violet scrim. Corner mode relies on the Accessibility service to know which app is in front.
 
 ## Privacy
 

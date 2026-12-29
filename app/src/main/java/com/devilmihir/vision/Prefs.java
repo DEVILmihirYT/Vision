@@ -22,7 +22,17 @@ public final class Prefs {
 
     public String getVoiceprint() { return sp.getString("voiceprint", ""); }
 
-    public float getThreshold() { return sp.getFloat("threshold", 0.82f); }
+    public float getThreshold() {
+        if (!sp.getBoolean("thresholdV2", false)) {
+            // One-time migration: old v1.2 thresholds (often 0.82+) made wake
+            // overly strict and missed real "Vision" utterances. Cap at 0.78.
+            float old = sp.getFloat("threshold", 0.82f);
+            float v = old > 0.01f ? Math.min(old, 0.78f) : 0.78f;
+            sp.edit().putFloat("threshold", v).putBoolean("thresholdV2", true).apply();
+            return v;
+        }
+        return sp.getFloat("threshold", 0.78f);
+    }
 
     public boolean isEnrolled() { return !getVoiceprint().isEmpty(); }
 
@@ -31,6 +41,7 @@ public final class Prefs {
                 .putString("name", name)
                 .putString("voiceprint", encodedVector)
                 .putFloat("threshold", threshold)
+                .putBoolean("thresholdV2", true)
                 .putLong("enrolledAt", System.currentTimeMillis())
                 .apply();
     }

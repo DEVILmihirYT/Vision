@@ -83,9 +83,29 @@ public final class CommandProcessor {
     private final VisionHost host;
     private final SpeechOutput speech;
     private final LlmBrain llm;
+    private LlmBrain.OrbHost orbHost;
 
     private volatile Runnable pendingAction = null;
     private volatile long pendingAt = 0L;
+
+    /**
+     * Pure phone actions stay silent: no spoken confirmation and no orb. Only
+     * conversational answers (questions, info, help, errors, confirmations)
+     * speak and show the orb.
+     */
+    private boolean silentTurn = true;
+
+    /** Rough intent check: does this sound like a question / conversation rather than an action? */
+    private static final Pattern QUESTION_LIKE = Pattern.compile(
+            ".*\\b(what|why|how|when|where|who|whom|whose|which|is|are|was|were|can|could|"
+                    + "should|would|will|tell\\s+me|explain|describe|define|meaning|compare|"
+                    + "difference|translate|calculate|solve|suggest|recommend|give\\s+me|"
+                    + "kya|kyaa|kaun|kaise|kaisay|kyu|kyun|kab|kahan|kitna|kitne|kitni|batao|bata|"
+                    + "samjhao|samjha|matlab|joke|story|shayari|news|weather|mausam|capital|price|"
+                    + "rate|score|result|summary|summarize|hello|hi|hey|good\\s+morning|good\\s+evening|"
+                    + "good\\s+night|thanks|thank\\s+you|who\\s+are\\s+you|your\\s+name|tum\\s+kaun|"
+                    + "aap\\s+kaun|search|browse|internet|web|google|dhundo|dhoondo|khojo).*",
+            Pattern.DOTALL);
 
     public CommandProcessor(Context ctx, Prefs prefs, VisionHost host, SpeechOutput speech) {
         this.ctx = ctx.getApplicationContext();
@@ -93,6 +113,17 @@ public final class CommandProcessor {
         this.host = host;
         this.speech = speech;
         this.llm = new LlmBrain(this.ctx, prefs, host, speech);
+    }
+
+    /** Aborts any in-flight cloud brain request/stream (used for barge-in). */
+    public void cancelBrainWork() {
+        try { llm.cancelCurrent(); } catch (Throwable ignored) {}
+    }
+
+    /** Passes the orb controller through to the brain so it can animate while thinking/speaking. */
+    public void setOrbHost(LlmBrain.OrbHost orbHost) {
+        this.orbHost = orbHost;
+        llm.setOrbHost(orbHost);
     }
 
     public synchronized boolean hasPendingConfirmation() {
@@ -121,11 +152,53 @@ public final class CommandProcessor {
 
     private void confirm(String prompt, Runnable action) {
         setPending(action);
+        // Confirmation prompts are safety-critical and always spoken.
         speech.speak(prompt + " Say yes to confirm, or no to cancel.");
     }
 
+    /** Result of a pure phone action: silent on success, speaks only failures. */
     private void say(PhoneActions.Result r) {
+        if (r == null) return;
+        if (!silentTurn || !r.ok) speech.speak(r.message);
+    }
+
+    /** Result that is itself the answer (battery, file contents, folder listing): always spoken. */
+    private void sayAnswer(PhoneActions.Result r) {
+        if (r == null) return;
+        ensureOrbForAnswer();
         speech.speak(r.message);
+    }
+
+    private void ensureOrbForAnswer() {
+        if (orbHost != null) {
+            try { orbHost.onBrainThinking(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Conversational speech (answers, help, refusals, errors): shows the orb and speaks. */
+    private void answerSpeak(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        ensureOrbForAnswer();
+        speech.speak(text);
+    }
+
+    /** Action feedback: success stays silent; failures are spoken so nothing fails invisibly. */
+    private void actionSpeak(boolean ok, String okMessage) {
+        if (!ok) speech.speak(okMessage);
+    }
+
+    private void hideOrbForAction() {
+        if (orbHost != null) {
+            try { orbHost.onBrainAction(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean isQuestionLike(String text) {
+        if (text == null) return false;
+        String t = text.trim();
+        if (t.isEmpty()) return false;
+        if (t.endsWith("?")) return true;
+        return QUESTION_LIKE.matcher(Wake.normalize(t)).matches();
     }
 
     private boolean handleConfirmation(String norm) {
@@ -140,12 +213,14 @@ public final class CommandProcessor {
         }
         if (YES_WORDS.contains(norm)) {
             takePending();
+            silentTurn = true;
+            hideOrbForAction();
             pending.run();
             return true;
         }
         if (NO_WORDS.contains(norm)) {
             takePending();
-            speech.speak("Cancelled.");
+            answerSpeak("Cancelled.");
             return true;
         }
         // User said something else: drop the pending action and process the new command.
@@ -158,10 +233,16 @@ public final class CommandProcessor {
         if (rawText == null) return;
         final String original = rawText.trim();
         if (original.isEmpty()) return;
+        // A new user turn has begun: lift any barge-in speech suppression from
+        // the previous reply (the single command worker guarantees the old
+        // turn has fully finished before this point).
+        speech.beginNewTurn();
         final String lower = original.toLowerCase(Locale.ROOT);
         final String norm = Wake.normalize(original);
 
+        silentTurn = true;
         if (handleConfirmation(norm)) return;
+        hideOrbForAction();
 
         // ---- Session control ----
         if (isStopSession(norm)) {
@@ -181,7 +262,7 @@ public final class CommandProcessor {
 
         // ---- Safety guard (banking, payments, card details and anything secret-related we can't do safely) ----
         if (SAFETY_BLOCK.matcher(norm).matches()) {
-            speech.speak("Sorry, I cannot do banking, payments, transfers or card actions. "
+            answerSpeak("Sorry, I cannot do banking, payments, transfers or card actions. "
                     + "To type an OTP or password once, say: type otp 123456. "
                     + "To unlock the phone with your saved PIN, say: unlock phone.");
             return;
@@ -211,7 +292,7 @@ public final class CommandProcessor {
                 speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
             } else {
                 boolean ok = acc.setTextOnFocused("");
-                speech.speak(ok ? "Cleared the text field." : "I couldn't find a text field.");
+                actionSpeak(ok, "I couldn't find a text field.");
             }
             return;
         }
@@ -244,9 +325,11 @@ public final class CommandProcessor {
 
         // ---- Optional cloud brain fallback ----
         if (llm.isConfigured()) {
-            llm.handle(original);
+            boolean conversational = isQuestionLike(original);
+            silentTurn = !conversational;
+            llm.handle(original, conversational);
         } else {
-            speech.speak("I don't know that command yet. Add a free brain key in Vision settings, or say help.");
+            answerSpeak("I don't know that command yet. Add a free brain key in Vision settings, or say help.");
         }
     }
 
@@ -450,7 +533,7 @@ public final class CommandProcessor {
         String body = orig(original, m, 2);
         PhoneActions.Contact contact = PhoneActions.resolveRecipient(ctx, recipientArg);
         if (contact == null) {
-            speech.speak("I couldn't find contact " + recipientArg
+            answerSpeak("I couldn't find contact " + recipientArg
                     + ". Grant contacts permission, or say message followed by a phone number.");
             return true;
         }
@@ -468,7 +551,7 @@ public final class CommandProcessor {
         if (targetArg.isEmpty()) return false;
         PhoneActions.Contact contact = PhoneActions.resolveRecipient(ctx, targetArg);
         if (contact == null) {
-            speech.speak("I couldn't find contact " + targetArg
+            answerSpeak("I couldn't find contact " + targetArg
                     + ". Grant contacts permission, or say call followed by a phone number.");
             return true;
         }
@@ -507,7 +590,7 @@ public final class CommandProcessor {
         m = Pattern.compile("^(?:read|show|padho)\\s+(?:the\\s+)?file\\s+(.+)$").matcher(lower);
         if (m.matches()) {
             File f = resolve(orig(original, m, 1));
-            say(PhoneActions.readFile(ctx, f));
+            sayAnswer(PhoneActions.readFile(ctx, f));
             return true;
         }
 
@@ -517,7 +600,7 @@ public final class CommandProcessor {
             String arg = orig(original, m, 1);
             if (looksLikePath(arg.toLowerCase(Locale.ROOT))) {
                 File f = resolve(arg);
-                say(PhoneActions.readFile(ctx, f));
+                sayAnswer(PhoneActions.readFile(ctx, f));
                 return true;
             }
         }
@@ -597,7 +680,7 @@ public final class CommandProcessor {
         if (m.matches()) {
             String arg = m.group(1) != null ? orig(original, m, 1) : "";
             File dir = arg.isEmpty() ? new File("/sdcard") : resolve(arg);
-            say(PhoneActions.listDir(ctx, dir));
+            sayAnswer(PhoneActions.listDir(ctx, dir));
             return true;
         }
 
@@ -607,7 +690,7 @@ public final class CommandProcessor {
         if (m.matches()) {
             String arg = orig(original, m, 1);
             File dir = arg.equals("sdcard") ? new File("/sdcard") : resolve(arg);
-            say(PhoneActions.listDir(ctx, dir));
+            sayAnswer(PhoneActions.listDir(ctx, dir));
             return true;
         }
 
@@ -703,7 +786,7 @@ public final class CommandProcessor {
             return;
         }
         boolean ok = acc.globalAction(action);
-        speech.speak(ok ? okMessage : "I couldn't do that.");
+        actionSpeak(ok, "I couldn't do that.");
     }
 
     private boolean handleSearchAndWeb(String original, String lower, String n) {
@@ -770,8 +853,10 @@ public final class CommandProcessor {
     private void webSearchWithBrainOrDirect(String query) {
         String q = query == null ? "" : query.trim();
         if (q.isEmpty()) return;
+        ensureOrbForAnswer();
         if (llm.isConfigured()) {
-            llm.handle("Search the web for \"" + q + "\" and tell me the answer in a short natural reply.");
+            silentTurn = false;
+            llm.handle("Search the web for \"" + q + "\" and tell me the answer in a short natural reply.", true);
         } else {
             String results = WebTools.search(prefs, q);
             speech.speak("Here is what I found. " + speakable(results, 550));
@@ -780,8 +865,10 @@ public final class CommandProcessor {
 
     private void browseWithBrainOrDirect(String url) {
         if (url == null || url.trim().isEmpty()) return;
+        ensureOrbForAnswer();
         if (llm.isConfigured()) {
-            llm.handle("Use the browser to open " + url + " and tell me what it says in a short natural reply.");
+            silentTurn = false;
+            llm.handle("Use the browser to open " + url + " and tell me what it says in a short natural reply.", true);
         } else {
             String content = WebTools.fetchPage(prefs, url);
             speech.speak("Here is what the page says. " + speakable(content, 650));
@@ -856,27 +943,25 @@ public final class CommandProcessor {
 
         if (seconds < 0L || command == null || command.isEmpty()) return false;
         if (seconds <= 0L || seconds * 1000L > TaskScheduler.MAX_DELAY_MS) {
-            speech.speak("The delay must be from one second up to twenty four hours.");
+            answerSpeak("The delay must be from one second up to twenty four hours.");
             return true;
         }
 
         String cNorm = Wake.normalize(command);
         if (SCHEDULE_SECRET.matcher(cNorm).matches()) {
-            speech.speak("Sorry, I won't schedule passwords, OTPs, PINs or banking details.");
+            answerSpeak("Sorry, I won't schedule passwords, OTPs, PINs or banking details.");
             return true;
         }
         if (SCHEDULE_UNSAFE.matcher(cNorm).matches()) {
-            speech.speak("That delayed action needs direct confirmation and isn't safe to schedule automatically.");
+            answerSpeak("That delayed action needs direct confirmation and isn't safe to schedule automatically.");
             return true;
         }
 
         long due = host.scheduleTask(command, seconds * 1000L);
-        if (due > 0L) {
-            speech.speak("Scheduled after " + TaskScheduler.formatDuration(seconds)
-                    + ": " + command);
-        } else {
-            speech.speak("I couldn't schedule that. The session must be running and the delay under twenty four hours.");
+        if (due <= 0L) {
+            answerSpeak("I couldn't schedule that. The session must be running and the delay under twenty four hours.");
         }
+        // Success is silent: scheduling is a pure action.
         return true;
     }
 
@@ -942,10 +1027,10 @@ public final class CommandProcessor {
             }
             String text = acc.getScreenText();
             if (text == null || text.isEmpty()) {
-                speech.speak("The screen has no readable text.");
+                answerSpeak("The screen has no readable text.");
             } else {
                 if (text.length() > 900) text = text.substring(0, 900) + ", and more.";
-                speech.speak("Screen says: " + text);
+                answerSpeak("Screen says: " + text);
             }
             return true;
         }
@@ -971,7 +1056,7 @@ public final class CommandProcessor {
             return true;
         }
         boolean ok = acc.scroll(dir);
-        speech.speak(ok ? ("Scrolled " + dir + ".") : "I couldn't scroll.");
+        actionSpeak(ok, "I couldn't scroll.");
         return true;
     }
 
@@ -993,7 +1078,7 @@ public final class CommandProcessor {
             return true;
         }
         boolean ok = acc.clickText(target);
-        speech.speak(ok ? ("Tapped " + target + ".") : ("I couldn't find " + target + " on screen."));
+        actionSpeak(ok, "I couldn't find " + target + " on screen.");
         return true;
     }
 
@@ -1009,7 +1094,7 @@ public final class CommandProcessor {
             return true;
         }
         boolean ok = acc.setTextOnFocused(text);
-        speech.speak(ok ? "Typed." : "I couldn't find a text field on screen.");
+        actionSpeak(ok, "I couldn't find a text field on screen.");
         return true;
     }
 
@@ -1048,7 +1133,7 @@ public final class CommandProcessor {
         }
         PhoneActions.Result r = PhoneActions.launchApp(ctx, arg);
         if (!r.ok && r.message.startsWith("I couldn't find an app") && llm.isConfigured()) {
-            llm.handle(original);
+            llm.handle(original, false);
         } else {
             say(r);
         }
@@ -1060,7 +1145,7 @@ public final class CommandProcessor {
             Intent i = new Intent(action);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(i);
-            speech.speak(okMessage);
+            // Success is silent; pure actions give no spoken confirmation.
         } catch (Throwable t) {
             speech.speak("I couldn't open that settings page.");
         }
@@ -1209,7 +1294,7 @@ public final class CommandProcessor {
         if (n.equals("help") || n.equals("what can you do") || n.equals("what can you do for me")
                 || n.equals("commands") || n.equals("features") || n.equals("kya kar sakte ho")
                 || n.equals("tum kya kar sakte ho")) {
-            speech.speak("I can open apps, tap and type, scroll, read the screen, change volume, "
+            answerSpeak("I can open apps, tap and type, scroll, read the screen, change volume, "
                     + "brightness, torch, Wi-Fi and Bluetooth, control music, take photos, and schedule "
                     + "waiting tasks for up to twenty four hours. I can search and browse the internet, "
                     + "lock or unlock the phone with your saved PIN, manage files, call, text, uninstall "
@@ -1221,18 +1306,19 @@ public final class CommandProcessor {
         if (n.equals("time") || n.equals("what time is it") || n.equals("whats the time")
                 || n.equals("current time") || n.equals("samay kya hai") || n.equals("kitne baje hai")) {
             String t = new SimpleDateFormat("h:mm a", Locale.US).format(new Date());
-            speech.speak("It is " + t + ".");
+            answerSpeak("It is " + t + ".");
             return true;
         }
         if (n.equals("date") || n.equals("whats the date") || n.equals("todays date")
-                || n.equals("what is the date") || n.equals("aaj ki date")) {
+                || n.equals("what is the date") || n.equals("aaj ki date")
+                || n.equals("whats todays date") || n.equals("aaj ka din")) {
             String d = new SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US).format(new Date());
-            speech.speak("Today is " + d + ".");
+            answerSpeak("Today is " + d + ".");
             return true;
         }
         if (n.equals("battery") || n.equals("battery percentage") || n.equals("battery status")
                 || n.equals("battery level") || n.equals("how much battery")) {
-            say(PhoneActions.batteryStatus(ctx));
+            sayAnswer(PhoneActions.batteryStatus(ctx));
             return true;
         }
         return false;

@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Cloud brain: Colab GPT-OSS 20B core + optional direct fallback.
@@ -48,12 +49,60 @@ public final class LlmBrain {
     private final Prefs prefs;
     private final VisionHost host;
     private final SpeechOutput speech;
+    private volatile OrbHost orbHost;
+    private final AtomicLong cancelEpoch = new AtomicLong(0);
+    private volatile HttpURLConnection activeConn;
+
+    /** Lets the service drive the floating orb from the brain without a hard dependency. */
+    public interface OrbHost {
+        void onBrainThinking();
+
+        void onBrainSpeaking();
+
+        void onBrainDone();
+
+        /** A pure phone action is starting: hide the orb so only the action happens. */
+        void onBrainAction();
+    }
+
+    public void setOrbHost(OrbHost host) {
+        orbHost = host;
+    }
+
+    /** Aborts the in-flight completion immediately (used when the user barges in). */
+    public void cancelCurrent() {
+        cancelEpoch.incrementAndGet();
+        HttpURLConnection c = activeConn;
+        activeConn = null;
+        if (c != null) {
+            try { c.disconnect(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean isCancelled(long epoch) {
+        return cancelEpoch.get() != epoch;
+    }
+
+    private static final class CancelledException extends RuntimeException {}
+
+    private void orbThinking() {
+        if (orbHost != null) {
+            try { orbHost.onBrainThinking(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void orbAction() {
+        if (orbHost != null) {
+            try { orbHost.onBrainAction(); } catch (Throwable ignored) {}
+        }
+    }
 
     public LlmBrain(Context ctx, Prefs prefs, VisionHost host, SpeechOutput speech) {
         this.ctx = ctx.getApplicationContext();
         this.prefs = prefs;
         this.host = host;
         this.speech = speech;
+        this.orbHost = null;
     }
 
     public boolean isConfigured() {
@@ -62,6 +111,18 @@ public final class LlmBrain {
 
     private interface PartialSayCallback {
         void onPartialSay(String say);
+    }
+
+    private void orbSpeaking() {
+        if (orbHost != null) {
+            try { orbHost.onBrainSpeaking(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void orbDone() {
+        if (orbHost != null) {
+            try { orbHost.onBrainDone(); } catch (Throwable ignored) {}
+        }
     }
 
     private static final class Endpoint {
@@ -126,7 +187,10 @@ public final class LlmBrain {
             + "{\"type\":\"remind\",\"seconds\":60,\"text\":\"drink water\"}\n"
             + "{\"type\":\"wait\",\"ms\":800} {\"type\":\"read_screen\"} {\"type\":\"sleep\"} {\"type\":\"stop\"}\n"
             + "Rules: Prefer acting directly. Put read_screen last if you need to see the updated screen. "
-            + "For delayed/long tasks use schedule (up to 24h). Keep say under 22 words unless the user asked "
+            + "For delayed/long tasks use schedule (up to 24h). Pure phone actions must be silent: when the "
+            + "user only asks you to do something on the phone (open, tap, type, scroll, photo, schedule, etc.) "
+            + "set \"say\":\"\" and put only the action(s). Only fill \"say\" when the user asked a question, "
+            + "wants an explanation, or is talking with you. Keep say under 22 words unless the user asked "
             + "for an explanation; answer questions directly and helpfully. Reply in the user's language: for "
             + "Hindi/Hinglish write Hindi words in Devanagari script (for natural Hindi speech) and keep English "
             + "names/tech words in Latin. Never handle passwords, OTPs, PINs, banking, payments or card details; "
@@ -134,6 +198,20 @@ public final class LlmBrain {
 
     /** Blocking; call from the command worker thread. Speaks the final reply. */
     public void handle(String command) {
+        handle(command, true);
+    }
+
+    /**
+     * Blocking; call from the command worker thread.
+     *
+     * @param conversational true for questions / small talk (orb + spoken answer),
+     *                       false for pure phone actions (silent until the model
+     *                       turns out to be answering instead of acting).
+     */
+    public void handle(String command, boolean conversational) {
+        final long epoch = cancelEpoch.get();
+        boolean speak = conversational;
+        if (speak) orbThinking(); else orbAction();
         if (!prefs.isLlmEnabled()) {
             speech.speak("Cloud brain is off. Enable it in Vision settings.");
             return;
@@ -150,15 +228,14 @@ public final class LlmBrain {
             if (colabCfg && !directCfg) {
                 speech.speak("Colab brain is not connected yet, and no fallback key is set. "
                         + "Restart the Colab notebook, or add a free Gemini key in Vision settings.");
-            } else {
-                speech.speak("Colab brain is not connected yet. Using fallback brain.");
-                Endpoint direct = directEndpoint();
-                if (direct == null) {
-                    speech.speak("No brain endpoint is available. Check Vision settings.");
-                    return;
-                }
-                chain.add(direct);
+                return;
             }
+            Endpoint direct = directEndpoint();
+            if (direct == null) {
+                speech.speak("No brain endpoint is available. Check Vision settings.");
+                return;
+            }
+            chain.add(direct);
         }
 
         String screen = readScreenText();
@@ -180,8 +257,10 @@ public final class LlmBrain {
                         + "\n\nGive the next JSON (say + remaining actions; actions empty if done).";
             }
 
-            SpeechStreamer streamer = new SpeechStreamer(speech);
-            Outcome outcome = completeWithFailover(chain, userMsg, streamer::onPartialSay);
+            if (isCancelled(epoch)) return;
+            SpeechStreamer streamer = new SpeechStreamer(speech, speak);
+            Outcome outcome = completeWithFailover(chain, userMsg, streamer::onPartialSay, epoch);
+            if (isCancelled(epoch)) return;
             if (outcome.content == null) {
                 if (!streamer.hasSpoken()) {
                     if (outcome.errorCode == 401 || outcome.errorCode == 403) {
@@ -201,6 +280,11 @@ public final class LlmBrain {
 
             JSONObject parsed = extractJson(content);
             if (parsed == null) {
+                if (!speak) {
+                    speak = true;
+                    orbThinking();
+                }
+                streamer.setEnabled(true);
                 String fallback = content == null ? "" : content.replaceAll("[`*#]", " ").trim();
                 if (fallback.length() > 420) fallback = fallback.substring(0, 420);
                 streamer.finish(fallback);
@@ -208,16 +292,35 @@ public final class LlmBrain {
                 return;
             }
 
+            if (isCancelled(epoch)) return;
             String say = parsed.optString("say", "").trim();
-            streamer.finish(say);
-            boolean roundSpoken = streamer.hasSpoken();
-            if (roundSpoken) anythingSpoken = true;
-            if (!say.isEmpty()) {
-                lastSay = say;
-                lastSaySpoken = roundSpoken;
-            }
-
             JSONArray actions = parsed.optJSONArray("actions");
+            boolean hasActions = actions != null && actions.length() > 0;
+
+            if (speak) {
+                streamer.finish(say);
+                boolean roundSpoken = streamer.hasSpoken();
+                if (roundSpoken) anythingSpoken = true;
+                if (!say.isEmpty()) {
+                    lastSay = say;
+                    lastSaySpoken = roundSpoken;
+                }
+            } else if (!hasActions) {
+                // No action came back, only a reply: treat it as conversation.
+                speak = true;
+                orbThinking();
+                streamer.setEnabled(true);
+                streamer.finish(say);
+                boolean roundSpoken = streamer.hasSpoken();
+                if (roundSpoken) anythingSpoken = true;
+                if (!say.isEmpty()) {
+                    lastSay = say;
+                    lastSaySpoken = roundSpoken;
+                }
+            }
+            // Pure action (speak == false and actions present): any "say" is
+            // suppressed so the action happens silently with no orb.
+
             boolean needsScreen = false;
             boolean needsContext = false;
             boolean stopNow = false;
@@ -226,6 +329,7 @@ public final class LlmBrain {
             if (actions != null) {
                 int limit = Math.min(actions.length(), 8);
                 for (int i = 0; i < limit && !stopNow; i++) {
+                    if (isCancelled(epoch)) return;
                     JSONObject a = actions.optJSONObject(i);
                     if (a == null) continue;
                     String type = a.optString("type", "").toLowerCase(Locale.ROOT);
@@ -360,10 +464,16 @@ public final class LlmBrain {
                 }
             }
 
+            if (isCancelled(epoch)) return;
             resultsSummary = results.toString();
             succeeded = true;
             if (stopNow) break;
             if ((needsScreen || needsContext) && round < MAX_ROUNDS - 1) {
+                if (!speak) {
+                    // A tool result is coming back for a spoken answer.
+                    speak = true;
+                    orbThinking();
+                }
                 if (needsScreen) {
                     sleepQuiet(400);
                     screen = readScreenText();
@@ -373,9 +483,12 @@ public final class LlmBrain {
             break;
         }
 
+        if (isCancelled(epoch)) return;
         if (!succeeded) return;
         if (lastSay.isEmpty()) {
-            if (!anythingSpoken && !lastSaySpoken) speech.speak("Done.");
+            // Pure actions stay completely silent. If the orb was opened for a
+            // conversational request that produced no answer, hide it.
+            if (speak && !anythingSpoken) orbAction();
             return;
         }
         if (!lastSaySpoken) speech.speak(lastSay);
@@ -386,12 +499,19 @@ public final class LlmBrain {
         private final SpeechOutput speech;
         private String spokenPrefix = "";
         private boolean any = false;
+        private boolean enabled;
 
-        SpeechStreamer(SpeechOutput speech) {
+        SpeechStreamer(SpeechOutput speech, boolean enabled) {
             this.speech = speech;
+            this.enabled = enabled;
+        }
+
+        void setEnabled(boolean value) {
+            enabled = value;
         }
 
         void onPartialSay(String partial) {
+            if (!enabled) return;
             if (partial == null || partial.isEmpty()) return;
             if (!spokenPrefix.isEmpty() && !partial.startsWith(spokenPrefix)) {
                 // Partial decode mismatch; wait for the final JSON say instead.
@@ -428,6 +548,7 @@ public final class LlmBrain {
         }
 
         void finish(String finalSay) {
+            if (!enabled) return;
             String f = finalSay == null ? "" : finalSay.trim();
             if (spokenPrefix.trim().isEmpty()) {
                 if (!f.isEmpty()) {
@@ -516,23 +637,43 @@ public final class LlmBrain {
         }
     }
 
-    private Outcome completeWithFailover(List<Endpoint> chain, String userMsg, PartialSayCallback cb) {
+    private Outcome completeWithFailover(List<Endpoint> chain, String userMsg,
+                                         PartialSayCallback cb, long epoch) {
         int lastCode = 0;
         int i = 0;
         while (i < chain.size()) {
+            if (isCancelled(epoch)) {
+                return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
+                        !prefs.getLlmKey().isEmpty());
+            }
             Endpoint ep = chain.get(i);
             try {
-                String content = requestCompletion(ep, userMsg, cb);
+                String content = requestCompletion(ep, userMsg, cb, epoch);
+                if (isCancelled(epoch)) {
+                    return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
+                            !prefs.getLlmKey().isEmpty());
+                }
                 if (ep.colab) lastColabFailureMs = 0L;
                 return new Outcome(content, 0, !prefs.getDiscoveryUrl().isEmpty(),
+                        !prefs.getLlmKey().isEmpty());
+            } catch (CancelledException ce) {
+                return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
                         !prefs.getLlmKey().isEmpty());
             } catch (HttpStatusException hse) {
                 lastCode = hse.code;
                 Log.w(TAG, (ep.colab ? "colab" : "direct") + " endpoint HTTP " + hse.code);
             } catch (Throwable t) {
+                if (isCancelled(epoch)) {
+                    return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
+                            !prefs.getLlmKey().isEmpty());
+                }
                 lastCode = 0;
                 Log.w(TAG, (ep.colab ? "colab" : "direct") + " endpoint error: "
                         + t.getClass().getSimpleName());
+            }
+            if (isCancelled(epoch)) {
+                return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
+                        !prefs.getLlmKey().isEmpty());
             }
             if (ep.colab) {
                 lastColabFailureMs = System.currentTimeMillis();
@@ -541,14 +682,19 @@ public final class LlmBrain {
                 if (fresh != null && (!fresh.url.equals(ep.url)
                         || !fresh.key.equals(ep.key) || !fresh.model.equals(ep.model))) {
                     try {
-                        String content = requestCompletion(fresh, userMsg, cb);
+                        String content = requestCompletion(fresh, userMsg, cb, epoch);
                         lastColabFailureMs = 0L;
                         chain.set(i, fresh);
                         return new Outcome(content, 0, true, !prefs.getLlmKey().isEmpty());
+                    } catch (CancelledException ce) {
+                        return new Outcome(null, -1, true, !prefs.getLlmKey().isEmpty());
                     } catch (HttpStatusException hse) {
                         lastCode = hse.code;
                         Log.w(TAG, "colab retry HTTP " + hse.code);
                     } catch (Throwable t) {
+                        if (isCancelled(epoch)) {
+                            return new Outcome(null, -1, true, !prefs.getLlmKey().isEmpty());
+                        }
                         lastCode = 0;
                         Log.w(TAG, "colab retry error: " + t.getClass().getSimpleName());
                     }
@@ -661,9 +807,11 @@ public final class LlmBrain {
         }
     }
 
-    private String requestCompletion(Endpoint ep, String userMsg, PartialSayCallback cb) throws Exception {
+    private String requestCompletion(Endpoint ep, String userMsg, PartialSayCallback cb, long epoch) throws Exception {
+        if (isCancelled(epoch)) throw new CancelledException();
         URL url = new URL(ep.url);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        activeConn = conn;
         // Short timeouts keep Vision snappy: a dead Colab tunnel fails over quickly.
         conn.setConnectTimeout(ep.colab ? 2500 : 6000);
         conn.setReadTimeout(ep.colab ? 16000 : 22000);
@@ -697,11 +845,22 @@ public final class LlmBrain {
         }
 
         byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-        try (OutputStream out = conn.getOutputStream()) {
-            out.write(payload);
+        try {
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+        } catch (Exception t) {
+            if (activeConn == conn) activeConn = null;
+            conn.disconnect();
+            if (isCancelled(epoch)) throw new CancelledException();
+            throw t;
         }
 
         int code = conn.getResponseCode();
+        if (isCancelled(epoch)) {
+            conn.disconnect();
+            throw new CancelledException();
+        }
         if (code < 200 || code >= 300) {
             String response = "";
             try { response = readStream(conn.getErrorStream()); } catch (Throwable ignored) {}
@@ -715,18 +874,21 @@ public final class LlmBrain {
         boolean isSse = ctype != null && ctype.toLowerCase(Locale.ROOT).contains("text/event-stream");
         String content;
         if (isSse) {
-            content = readSse(conn.getInputStream(), cb);
+            content = readSse(conn.getInputStream(), cb, epoch);
             conn.disconnect();
         } else {
             // Endpoint ignored stream=true and returned a normal JSON body.
             String response = readStream(conn.getInputStream());
             conn.disconnect();
+            if (isCancelled(epoch)) throw new CancelledException();
             content = extractMessageContent(response);
             if (content != null && !content.isEmpty()) {
                 String partial = extractPartialSay(content);
                 if (partial != null && cb != null) cb.onPartialSay(partial);
             }
         }
+        if (activeConn == conn) activeConn = null;
+        if (isCancelled(epoch)) throw new CancelledException();
         if (content == null) content = "";
         if (content.trim().isEmpty()) throw new Exception("Empty answer");
         return content;
@@ -750,13 +912,14 @@ public final class LlmBrain {
     }
 
     /** Reads OpenAI-style SSE chunks (stream=true) and reports partial "say" text as it grows. */
-    private static String readSse(InputStream in, PartialSayCallback cb) throws Exception {
+    private String readSse(InputStream in, PartialSayCallback cb, long epoch) throws Exception {
         if (in == null) return "";
         StringBuilder content = new StringBuilder();
         String lastPartial = null;
         try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
+                if (isCancelled(epoch)) throw new CancelledException();
                 if (!line.startsWith("data:")) continue;
                 String data = line.substring(5).trim();
                 if (data.isEmpty()) continue;
@@ -784,6 +947,7 @@ public final class LlmBrain {
                         content.append(piece);
                         if (content.length() > 200000) break;
                         if (cb != null) {
+                            if (isCancelled(epoch)) throw new CancelledException();
                             String partial = extractPartialSay(content.toString());
                             if (partial != null && !partial.isEmpty() && !partial.equals(lastPartial)) {
                                 lastPartial = partial;

@@ -9,7 +9,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -67,6 +69,9 @@ public class VisionService extends Service implements VisionHost {
     private PowerManager.WakeLock wakeLock;
     private ExecutorService commandExecutor;
     private final AtomicInteger pendingOps = new AtomicInteger(0);
+    private OrbOverlay orb;
+    private volatile long orbShownAtMs = 0L;
+    private ToneGenerator wakeTone;
 
     private volatile boolean running = false;
     private volatile boolean stopping = false;
@@ -77,12 +82,22 @@ public class VisionService extends Service implements VisionHost {
     private volatile long sessionStartMono = 0L;    // monotonic, for the 24 h cap
     private volatile long lastUserVoiceMs = 0L;
     private long lastWakeAttemptMs = 0L;            // audio thread only
+    private volatile boolean bargeInArmed = false;
 
     private Thread audioThread;
     private volatile AudioRecord audioRecord;
     private volatile Model model;
     private volatile Recognizer recognizer;
     private final AtomicBoolean commandQueued = new AtomicBoolean(false);
+    // Barge-in: a few words of verified speech while Vision speaks pause TTS so
+    // the user's new sentence is captured cleanly, then the reply resumes.
+    private static final long BARGE_MIN_SILENCE_MS = 900L;
+    private volatile long bargeVoiceEndMono = 0L;
+    private String partialCommand = null;   // audio thread only
+    private long partialAtMono = 0L;        // audio thread only
+    private long partialChangedMono = 0L;   // audio thread only
+    private static final long PARTIAL_LIFETIME_MS = 7000L;
+    private long lastSpeechGapStart = 0L;   // audio thread only
 
     // ---------------------------------------------------------------------
     // Lifecycle
@@ -96,6 +111,29 @@ public class VisionService extends Service implements VisionHost {
         speech = new SpeechOutput(this);
         scheduler = new TaskScheduler(this);
         processor = new CommandProcessor(this, prefs, this, speech);
+        orb = OrbOverlay.get(this);
+        try {
+            processor.setOrbHost(new LlmBrain.OrbHost() {
+                @Override public void onBrainThinking() { if (awake) showOrb(OrbOverlay.STATE_THINKING); }
+                @Override public void onBrainSpeaking() { orbState(OrbOverlay.STATE_SPEAKING); }
+                @Override public void onBrainDone() { orbState(OrbOverlay.STATE_LISTENING); }
+                @Override public void onBrainAction() { hideOrbNow(); }
+            });
+        } catch (Throwable ignored) {}
+        // Wake itself only plays a short chime (orb stays hidden). Any spoken
+        // answer, question or error while awake brings up the orb in speaking
+        // state; pure silent actions never reach this callback.
+        speech.setOnSpeechStart(() -> {
+            if (awake) showOrb(OrbOverlay.STATE_SPEAKING);
+            else orbState(OrbOverlay.STATE_SPEAKING);
+        });
+        speech.setOnSpeechDone(() -> {
+            orbState(OrbOverlay.STATE_LISTENING);
+            if (!awake) orb.hide(300L);
+        });
+        try {
+            wakeTone = new ToneGenerator(AudioManager.STREAM_MUSIC, 55);
+        } catch (Throwable ignored) {}
         commandExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "VisionCommand");
             t.setDaemon(true);
@@ -163,6 +201,7 @@ public class VisionService extends Service implements VisionHost {
     public void onDestroy() {
         running = false;
         try { if (scheduler != null) scheduler.stop(false); } catch (Throwable ignored) {}
+        try { if (orb != null) orb.hide(0L); } catch (Throwable ignored) {}
         if (audioThread != null) {
             try { audioThread.interrupt(); } catch (Throwable ignored) {}
             try { audioThread.join(1300); } catch (Throwable ignored) {}
@@ -180,6 +219,10 @@ public class VisionService extends Service implements VisionHost {
         try {
             if (speech != null) speech.shutdown();
         } catch (Throwable ignored) {}
+        try {
+            if (wakeTone != null) wakeTone.release();
+        } catch (Throwable ignored) {}
+        wakeTone = null;
         try {
             prefs.setRunning(false);
             prefs.setSleeping(true);
@@ -302,7 +345,10 @@ public class VisionService extends Service implements VisionHost {
             updateNotification();
 
             short[] buf = new short[CHUNK];
-            boolean suppressedPrev = false;
+            boolean needReset = false;      // recognizer holds stale/suppressed audio
+            boolean bargeCapture = false;   // barge speech started; TTS is paused and recognizer stays alive
+            boolean lastWasBargeWindow = false;
+            boolean prevSpeaking = false;
             long lastPartialCheck = 0L;
             long lastAwakeVoiceCheck = 0L;
             int readErrors = 0;
@@ -329,18 +375,115 @@ public class VisionService extends Service implements VisionHost {
                 readErrors = 0;
                 if (n == 0) continue;
 
-                boolean suppress = processing || stopping || speech.isSpeaking();
-                if (suppress) {
-                    suppressedPrev = true;
-                } else {
-                    if (suppressedPrev) {
-                        // Fresh start after TTS / command execution: clear stale audio.
-                        suppressedPrev = false;
-                        try { localRecognizer.reset(); } catch (Throwable ignored) {}
+                // Live mic level for the listening orb wave (music-visualizer style).
+                if (awake) {
+                    double sum = 0.0;
+                    for (int i = 0; i < n; i++) {
+                        double v = buf[i];
+                        sum += v * v;
+                    }
+                    float rms = (float) Math.sqrt(sum / (double) n);
+                    float lvl = (rms - 100f) / 4200f;
+                    if (lvl < 0f) lvl = 0f;
+                    if (lvl > 1f) lvl = 1f;
+                    try { if (orb != null) orb.updateLevel(lvl); } catch (Throwable ignored) {}
+                }
+
+                boolean speakingNow = speech.isSpeaking();
+                // While a command executes we normally keep Vosk out of the mic,
+                // but if TTS is already speaking (streaming brain reply) the barge
+                // window must stay open so the user can interrupt mid-answer.
+                boolean busy = (processing && !speakingNow) || stopping;
+
+                if (busy) {
+                    // Command executing / stopping: keep the mic out of Vosk and
+                    // remember to reset before the next real listen window.
+                    prevSpeaking = speakingNow;
+                    needReset = true;
+                    lastWasBargeWindow = false;
+                    bargeCapture = false;
+                    partialCommand = null;
+                    partialAtMono = 0L;
+                    partialChangedMono = 0L;
+                    lastSpeechGapStart = 0L;
+                    lastUserVoiceMs = nowMono;
+                    continue;
+                }
+
+                boolean bargeWindow = speakingNow || bargeCapture;
+                if (bargeWindow) {
+                    lastWasBargeWindow = true;
+                    // Fresh start when TTS just began after a command: drop stale audio.
+                    if (needReset || (speakingNow && !prevSpeaking)) {
+                        needReset = false;
+                        safeReset(localRecognizer);
                         clearRing();
                         lastUserVoiceMs = nowMono;
                         lastPartialCheck = 0L;
                         lastAwakeVoiceCheck = 0L;
+                        partialCommand = null;
+                        partialAtMono = 0L;
+                        partialChangedMono = 0L;
+                        lastSpeechGapStart = 0L;
+                    }
+
+                    ringAppend(buf, n);
+                    short[] ds = AudioUtil.downsample2(buf, n);
+                    boolean end = localRecognizer.acceptWaveForm(ds, ds.length);
+                    if (end) {
+                        String text = parseField(localRecognizer.getResult(), "text");
+                        bargeCapture = false;
+                        partialCommand = null;
+                        partialAtMono = 0L;
+                        partialChangedMono = 0L;
+                        lastSpeechGapStart = 0L;
+                        handleBargeFinal(text, nowMono);
+                        needReset = true;
+                    } else if (nowMono - lastPartialCheck >= 250L) {
+                        lastPartialCheck = nowMono;
+                        String partial = parseField(localRecognizer.getPartialResult(), "partial");
+                        if (!partial.isEmpty() && Wake.normalize(partial).length() >= 2) {
+                            if (!partial.equals(partialCommand)) {
+                                partialCommand = partial;
+                                partialChangedMono = nowMono;
+                            }
+                            partialAtMono = nowMono;
+                            boolean paused = trackBargeVoice(nowMono);
+                            if (paused) bargeCapture = true;
+                        }
+                    }
+
+                    // Barge sentence finished with a pause (Vosk sometimes never emits a final).
+                    if (bargeCapture && partialCommand != null
+                            && nowMono - partialChangedMono >= BARGE_MIN_SILENCE_MS
+                            && nowMono - lastUserVoiceMs < 5000L) {
+                        String text = partialCommand;
+                        bargeCapture = false;
+                        partialCommand = null;
+                        partialAtMono = 0L;
+                        partialChangedMono = 0L;
+                        lastSpeechGapStart = 0L;
+                        handleBargeFinal(text, nowMono);
+                        needReset = true;
+                    }
+                } else {
+                    // Normal listening window. Reset after suppressed audio, after a
+                    // finished TTS reply, or when a barge attempt fell back to listening.
+                    if (lastWasBargeWindow) {
+                        needReset = true;
+                        lastWasBargeWindow = false;
+                    }
+                    if (needReset) {
+                        needReset = false;
+                        safeReset(localRecognizer);
+                        clearRing();
+                        lastUserVoiceMs = nowMono;
+                        lastPartialCheck = 0L;
+                        lastAwakeVoiceCheck = 0L;
+                        partialCommand = null;
+                        partialAtMono = 0L;
+                        partialChangedMono = 0L;
+                        lastSpeechGapStart = 0L;
                     }
                     ringAppend(buf, n);
                     short[] ds = AudioUtil.downsample2(buf, n);
@@ -348,27 +491,57 @@ public class VisionService extends Service implements VisionHost {
                     if (end) {
                         String text = parseField(localRecognizer.getResult(), "text");
                         handleFinal(text, nowMono);
+                        needReset = true;
+                        partialCommand = null;
+                        partialAtMono = 0L;
+                        partialChangedMono = 0L;
+                        lastSpeechGapStart = 0L;
                     } else if (nowMono - lastPartialCheck >= 250L) {
                         lastPartialCheck = nowMono;
                         String partial = parseField(localRecognizer.getPartialResult(), "partial");
                         if (!awake) {
                             handlePartial(partial, nowMono);
-                        } else if (!partial.isEmpty() && nowMono - lastAwakeVoiceCheck >= 500L) {
-                            // User is mid-sentence: verified partial speech keeps the 10s sleep timer alive.
-                            lastAwakeVoiceCheck = nowMono;
-                            float sim = verifySpeaker(WAKE_TAIL_SAMPLES);
-                            if (sim >= 0 && sim >= prefs.getThreshold()) {
-                                lastUserVoiceMs = nowMono;
-                                prefs.setLastHeard(System.currentTimeMillis());
+                        } else {
+                            if (!partial.isEmpty()) {
+                                // Keep the newest partial as the growing sentence.
+                                if (!partial.equals(partialCommand)) {
+                                    partialCommand = partial;
+                                    partialChangedMono = nowMono;
+                                }
+                                partialAtMono = nowMono;
+                            }
+                            if (!partial.isEmpty() && nowMono - lastAwakeVoiceCheck >= 500L) {
+                                lastAwakeVoiceCheck = nowMono;
+                                float sim = verifySpeaker(WAKE_TAIL_SAMPLES);
+                                if (sim >= 0 && sim >= prefs.getThreshold()) {
+                                    lastUserVoiceMs = nowMono;
+                                    prefs.setLastHeard(System.currentTimeMillis());
+                                }
                             }
                         }
                     }
+                    // No-final safety: the partial stopped growing and stayed
+                    // unchanged for a while, so treat it as the user's full sentence.
+                    if (awake && partialCommand != null
+                            && nowMono - partialChangedMono > 1800L
+                            && nowMono - lastUserVoiceMs < 9000L) {
+                        String text = partialCommand;
+                        partialCommand = null;
+                        partialAtMono = 0L;
+                        partialChangedMono = 0L;
+                        lastSpeechGapStart = 0L;
+                        safeReset(localRecognizer);
+                        handleFinal(text, nowMono);
+                        needReset = true;
+                    }
                 }
 
-                // Sleep mode after 10 s with no verified enrolled-user voice while awake.
-                if (running && awake && !processing && !speech.isSpeaking() && !stopping) {
+                prevSpeaking = speakingNow;
+
+                // Sleep silently after 10 s with no verified enrolled-user voice while awake.
+                if (running && awake && !processing && !bargeCapture && !speech.isSpeaking() && !stopping) {
                     if (nowMono - lastUserVoiceMs >= SLEEP_TIMEOUT_MS) {
-                        goToSleepInternal(true);
+                        goToSleepInternal(false);
                     }
                 }
             }
@@ -388,6 +561,10 @@ public class VisionService extends Service implements VisionHost {
             if (recognizer == localRecognizer) recognizer = null;
             if (model == localModel) model = null;
         }
+    }
+
+    private static void safeReset(Recognizer r) {
+        try { if (r != null) r.reset(); } catch (Throwable ignored) {}
     }
 
     private static String parseField(String json, String key) {
@@ -455,11 +632,7 @@ public class VisionService extends Service implements VisionHost {
             prefs.setLastHeard(System.currentTimeMillis());
             wakeUp(nowMono);
             String rest = Wake.remainderAfterWake(trimmed);
-            if (rest.isEmpty()) {
-                speech.speak("Yes?");
-            } else {
-                dispatchCommand(rest);
-            }
+            if (!rest.isEmpty()) dispatchCommand(rest);
         } else {
             // Already awake: every final utterance must pass the speaker check.
             float sim = verifySpeaker(FINAL_TAIL_SAMPLES);
@@ -469,10 +642,7 @@ public class VisionService extends Service implements VisionHost {
             String cmd;
             if (Wake.startsWithWake(trimmed)) {
                 cmd = Wake.stripLeading(trimmed);
-                if (cmd.isEmpty()) {
-                    speech.speak("Yes?");
-                    return;
-                }
+                if (cmd.isEmpty()) return;
             } else {
                 cmd = trimmed;
             }
@@ -485,6 +655,102 @@ public class VisionService extends Service implements VisionHost {
         lastUserVoiceMs = nowMono;
         prefs.setSleeping(false);
         updateNotification();
+        // Wake reacts with a tiny chime only: no speech and no orb until the
+        // user actually asks something conversational.
+        playWakeCue();
+    }
+
+    private void playWakeCue() {
+        try {
+            if (wakeTone == null) wakeTone = new ToneGenerator(AudioManager.STREAM_MUSIC, 55);
+            wakeTone.startTone(ToneGenerator.TONE_PROP_BEEP, 90);
+        } catch (Throwable ignored) {}
+    }
+
+    // ---------------------------------------------------------------------
+    // Barge-in (audio thread)
+    // ---------------------------------------------------------------------
+
+    /**
+     * Detects verified user speech while Vision is speaking and pauses TTS.
+     * Returns true when this call paused TTS (barge capture is now active).
+     */
+    private boolean trackBargeVoice(long nowMono) {
+        if (!awake || stopping || !running) return false;
+        float sim = verifySpeaker(WAKE_TAIL_SAMPLES);
+        if (sim >= 0 && sim >= prefs.getThreshold() * 0.92f) {
+            lastUserVoiceMs = nowMono;
+            prefs.setLastHeard(System.currentTimeMillis());
+            if (!speech.isSpeaking()) return false;
+            // Verified interruption: pause TTS and abort any in-flight brain
+            // request immediately so the old answer cannot restart.
+            speech.pauseForBargeIn();
+            orbState(OrbOverlay.STATE_LISTENING);
+            try { processor.cancelBrainWork(); } catch (Throwable ignored) {}
+            bargeVoiceEndMono = nowMono;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Handles a final/complete barge-in sentence. Returns true when a command or
+     * sleep was dispatched; false when it fell back to plain listening.
+     */
+    private boolean handleBargeFinal(String text, long nowMono) {
+        if (text == null) return false;
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) return false;
+        float sim = verifySpeaker(FINAL_TAIL_SAMPLES);
+        if (sim < 0 || sim < prefs.getThreshold() * 0.92f) return false;
+        prefs.setLastHeard(System.currentTimeMillis());
+        lastUserVoiceMs = nowMono;
+        speech.cancelForBargeIn();
+        String cmd = trimmed;
+        if (Wake.startsWithWake(trimmed)) {
+            cmd = Wake.stripLeading(trimmed);
+        }
+        if (cmd.isEmpty()) {
+            // User interrupted just to get Vision's attention: stay listening.
+            showOrb(OrbOverlay.STATE_LISTENING);
+            return false;
+        }
+        if (isSleepIntent(cmd)) {
+            requestSleep();
+            return true;
+        }
+        // Orb stays hidden here; conversational commands open it from the
+        // processor, while pure actions run silently.
+        try { processor.cancelBrainWork(); } catch (Throwable ignored) {}
+        dispatchCommandInternal(cmd, true);
+        return true;
+    }
+
+    private static boolean isSleepIntent(String cmd) {
+        String n = Wake.normalize(cmd);
+        return n.equals("stop") || n.equals("stop vision") || n.equals("chup ho jao")
+                || n.equals("quiet") || n.equals("silence") || n.equals("ruk jao")
+                || n.equals("bas karo") || n.equals("band karo") || n.equals("shut up");
+    }
+
+    /** Shows the orb in a mode picked from the current foreground app. */
+    private void showOrb(int state) {
+        try {
+            int mode = OrbOverlay.autoMode(this);
+            orb.show(mode, state);
+            orbShownAtMs = SystemClock.elapsedRealtime();
+        } catch (Throwable ignored) {}
+    }
+
+    private void hideOrbNow() {
+        try {
+            orb.hide(0L);
+            orbShownAtMs = 0L;
+        } catch (Throwable ignored) {}
+    }
+
+    private void orbState(int state) {
+        try { orb.setState(state); } catch (Throwable ignored) {}
     }
 
     private void goToSleepInternal(boolean announce) {
@@ -493,12 +759,25 @@ public class VisionService extends Service implements VisionHost {
         processor.clearPending();
         prefs.setSleeping(true);
         updateNotification();
-        if (announce) speech.speak("Going to sleep.");
+        try { speech.stop(); } catch (Throwable ignored) {}
+        try { orb.hide(120L); } catch (Throwable ignored) {}
+        orbShownAtMs = 0L;
+        // Sleep is silent so Vision never talks or pops the orb just to sleep.
     }
 
     private void dispatchCommand(String command) {
+        dispatchCommandInternal(command, false);
+    }
+
+    private void dispatchCommandInternal(String command, boolean force) {
         if (command == null || command.trim().isEmpty()) return;
-        if (!commandQueued.compareAndSet(false, true)) return;
+        if (!force) {
+            if (!commandQueued.compareAndSet(false, true)) return;
+        } else {
+            // Barge-in: the old turn was aborted; queue the new command even if
+            // the worker is still unwinding the cancelled request.
+            commandQueued.set(true);
+        }
         pendingOps.incrementAndGet();
         processing = true;
         final String cmd = command.trim();
@@ -532,7 +811,10 @@ public class VisionService extends Service implements VisionHost {
             String text = command.substring("__remind__:".length()).trim();
             if (!text.isEmpty()) {
                 prefs.setLastHeard(System.currentTimeMillis());
+                speech.beginNewTurn();
+                showOrb(OrbOverlay.STATE_SPEAKING);
                 speech.speak("Reminder: " + text);
+                mainHandler.postDelayed(() -> orbState(OrbOverlay.STATE_LISTENING), 3500L);
             }
             return;
         }
@@ -564,7 +846,7 @@ public class VisionService extends Service implements VisionHost {
     public void requestSleep() {
         mainHandler.post(() -> {
             if (!running) return;
-            goToSleepInternal(true);
+            goToSleepInternal(false);
         });
     }
 
@@ -591,6 +873,8 @@ public class VisionService extends Service implements VisionHost {
         prefs.setSleeping(true);
         try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         processor.clearPending();
+        hideOrbNow();
+        speech.beginNewTurn();
         speech.speak(message);
         mainHandler.postDelayed(() -> {
             try { stopForeground(true); } catch (Throwable ignored) {}
@@ -607,6 +891,8 @@ public class VisionService extends Service implements VisionHost {
         prefs.setSleeping(true);
         try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         processor.clearPending();
+        hideOrbNow();
+        speech.beginNewTurn();
         speech.speak("Twenty four hours complete. Stopping Vision.");
         mainHandler.postDelayed(() -> {
             try { stopForeground(true); } catch (Throwable ignored) {}
@@ -618,6 +904,7 @@ public class VisionService extends Service implements VisionHost {
         stopping = true;
         running = false;
         awake = false;
+        hideOrbNow();
         try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         try {
             prefs.setRunning(false);
@@ -628,7 +915,7 @@ public class VisionService extends Service implements VisionHost {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(NOTIF_ID, buildNotification("Vision stopped", message));
         } catch (Throwable ignored) {}
-        try { speech.speak("Vision stopped. " + message); } catch (Throwable ignored) {}
+        try { speech.beginNewTurn(); speech.speak("Vision stopped. " + message); } catch (Throwable ignored) {}
         mainHandler.postDelayed(() -> {
             try { stopForeground(true); } catch (Throwable ignored) {}
             stopSelf();

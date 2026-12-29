@@ -26,7 +26,7 @@ public final class VoicePrint {
     private static final int NUM_MEL = 26;
     private static final int NUM_CEPS = 12;     // C1..C12
     private static final int DIM = NUM_CEPS * 4;
-    private static final int MIN_VOICED_FRAMES = 15;
+    private static final int MIN_VOICED_FRAMES = 12;
 
     private static final float[] HAMMING = new float[FRAME_LEN];
     private static final float[][] MEL = new float[NUM_MEL][FFT_SIZE / 2 + 1];

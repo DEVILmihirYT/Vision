@@ -12,10 +12,14 @@ import java.util.regex.Pattern;
  */
 public final class Wake {
     public static final Pattern WAKE_ANYWHERE = Pattern.compile(
-            "(?i)(?:\\b(?:hey|hay|hi|ok|okay)\\s+)?(?:\\bvision\\b|\\bvisual\\b|\\bwishing\\b|\\bdivisions?\\b)");
+            "(?i)(?:\\b(?:hey|hay|hi|ok|okay)\\s+)?(?:\\bvision\\b|\\bvisual\\b|\\bwishing\\b"
+                    + "|\\bdivisions?\\b|\\bvishal\\b|\\bvishen\\b|\\bwejan\\b|\\bvision's\\b"
+                    + "|\\bvisio\\b|\\bwision\\b|\\bwizion\\b|\\bvyzion\\b|\\bveesion\\b)");
 
     private static final Pattern WAKE_LEADING = Pattern.compile(
-            "^\\s*(?:(?:hey|hay|hi|ok|okay)\\s+)?(?:vision|visual|wishing|divisions?)\\b[\\s,.:;-]*",
+            "^\\s*(?:(?:hey|hay|hi|ok|okay)\\s+)?(?:vision|visual|wishing|divisions?|vishal|vishen|wejan"
+                    + "|visio|wision|wizion|vyzion|veesion)"
+                    + "(?:'s)?\\b[\\s,.:;-]*",
             Pattern.CASE_INSENSITIVE);
 
     private Wake() {}

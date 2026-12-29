@@ -46,6 +46,10 @@ public final class SpeechOutput {
     private volatile int generation = 0;
     private volatile String pendingText = null;
     private volatile String voiceInfo = "Preparing natural voice...";
+    private volatile boolean muted = false;
+    private volatile boolean interrupted = false;
+    private volatile Runnable onSpeechStart;
+    private volatile Runnable onSpeechDone;
 
     // Main-thread only.
     private Voice hiVoice;
@@ -134,6 +138,10 @@ public final class SpeechOutput {
         if (left <= 0) {
             outstanding.set(0);
             speaking = false;
+            Runnable r = onSpeechDone;
+            if (r != null) {
+                try { main.post(r); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -257,9 +265,16 @@ public final class SpeechOutput {
         return Math.max(4000L, Math.min(120000L, length * 115L + 4000L));
     }
 
+    /** Called at the start of every fresh user turn so barge-in suppression is lifted. */
+    public void beginNewTurn() {
+        interrupted = false;
+    }
+
     public void speak(final String text) {
         if (text == null || text.trim().isEmpty()) return;
         final String clean = text.trim();
+        if (interrupted) return;
+        if (muted && !likelyError(clean)) return;
         speakBudgetMs = budgetFor(clean.length());
         speakStartMs = SystemClock.elapsedRealtime();
         speaking = true;
@@ -276,9 +291,45 @@ public final class SpeechOutput {
         });
     }
 
+    // ---------------------------------------------------------------------
+    // Mute (silent actions) + orb callbacks
+    // ---------------------------------------------------------------------
+
+    /**
+     * While muted, normal confirmations are suppressed so pure actions stay
+     * silent. Likely error messages still speak, so failures are never hidden.
+     */
+    public void setMuted(boolean m) {
+        muted = m;
+    }
+
+    public boolean isMuted() {
+        return muted;
+    }
+
+    private static boolean likelyError(String text) {
+        String s = text == null ? "" : text.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) return false;
+        return s.startsWith("accessibility") || s.startsWith("i couldn")
+                || s.startsWith("couldn") || s.startsWith("permission")
+                || s.startsWith("not found") || s.startsWith("folder not")
+                || s.startsWith("file not") || s.startsWith("failed")
+                || s.startsWith("error") || s.startsWith("missing")
+                || s.startsWith("couldn't");
+    }
+
+    public void setOnSpeechStart(Runnable r) {
+        onSpeechStart = r;
+    }
+
+    public void setOnSpeechDone(Runnable r) {
+        onSpeechDone = r;
+    }
+
     /** Queues additional text behind current speech (streaming brain replies). */
     public void append(final String text) {
         if (text == null || text.trim().isEmpty()) return;
+        if (interrupted) return;
         final String clean = text.trim();
         speakBudgetMs = Math.max(speakBudgetMs, budgetFor(clean.length()));
         main.post(() -> {
@@ -323,6 +374,10 @@ public final class SpeechOutput {
             for (int i = 0; i < segs.size(); i++) {
                 speakSegment(segs.get(i), i == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, newGen);
             }
+            Runnable r = onSpeechStart;
+            if (r != null) {
+                try { r.run(); } catch (Throwable ignored) {}
+            }
         } catch (Throwable t) {
             outstanding.set(0);
             speaking = false;
@@ -340,11 +395,47 @@ public final class SpeechOutput {
         return true;
     }
 
+    // ---------------------------------------------------------------------
+    // Barge-in support
+    // ---------------------------------------------------------------------
+
+    /**
+     * Pauses the current utterance the moment verified user speech is heard.
+     * The queue is kept so a plain "continue" can resume it later; the
+     * interrupted reply is not auto-resumed (the user's new words win).
+     */
+    public void pauseForBargeIn() {
+        interrupted = true;
+        generation++;
+        speaking = false;
+        pendingText = null;
+        main.post(() -> {
+            if (tts != null) {
+                try { tts.stop(); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    /** Fully cancels the current utterance (used once the interrupting sentence is final). */
+    public void cancelForBargeIn() {
+        interrupted = true;
+        generation++;
+        outstanding.set(0);
+        speaking = false;
+        pendingText = null;
+        main.post(() -> {
+            if (tts != null) {
+                try { tts.stop(); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     public String getVoiceInfo() {
         return voiceInfo;
     }
 
     public void stop() {
+        interrupted = true;
         generation++;
         outstanding.set(0);
         speaking = false;
@@ -357,6 +448,7 @@ public final class SpeechOutput {
     }
 
     public void shutdown() {
+        interrupted = true;
         generation++;
         outstanding.set(0);
         speaking = false;

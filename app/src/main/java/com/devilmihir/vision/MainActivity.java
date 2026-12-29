@@ -48,13 +48,21 @@ public class MainActivity extends Activity {
     private static final int REQ_EXTRA = 101;
     private static final int REQ_FILES_LEGACY = 102;
 
-    private static final int COL_NAVY = 0xFF130A33;
-    private static final int COL_VIOLET = 0xFF6D28D9;
-    private static final int COL_RED = 0xFFC62828;
-    private static final int COL_BLUE = 0xFF2563EB;
-    private static final int COL_TEXT = 0xFF1E293B;
-    private static final int COL_MUTED = 0xFF5B6B80;
-    private static final int COL_LIGHT_BTN = 0xFFE6EDF7;
+    // Dark violet cosmic palette (logo itself stays untouched).
+    private static final int COL_NAVY = 0xFFF3EEFF;
+    private static final int COL_VIOLET = 0xFF7C3AED;
+    private static final int COL_RED = 0xFFDC2626;
+    private static final int COL_BLUE = 0xFF9333EA;
+    private static final int COL_TEXT = 0xFFE4DCFF;
+    private static final int COL_MUTED = 0xFFA99BD6;
+    private static final int COL_LIGHT_BTN = 0xFF2A1A5E;
+    private static final int COL_CARD = 0xCC151033;
+    private static final int COL_CARD_STROKE = 0xFF3B2A75;
+    private static final int COL_INPUT = 0xFF120A2E;
+    private static final int COL_HINT = 0xFF8B7BB8;
+    private static final int COL_CYAN = 0xFF67E8F9;
+    private static final int COL_BG_TOP = 0xFF07051A;
+    private static final int COL_BG_BOTTOM = 0xFF150A3A;
 
     private Prefs prefs;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -97,6 +105,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            getWindow().setStatusBarColor(COL_BG_TOP);
+            getWindow().setNavigationBarColor(COL_BG_TOP);
+            getWindow().getDecorView().setSystemUiVisibility(0);
+        } catch (Throwable ignored) {}
         prefs = new Prefs(this);
         buildUi();
         loadBrainSettings();
@@ -139,13 +152,32 @@ public class MainActivity extends Activity {
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(0xFFF4F7FB);
+        GradientDrawable pageBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{COL_BG_TOP, 0xFF0D0726, COL_BG_BOTTOM});
+        scroll.setBackground(pageBg);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(18), dp(16), dp(28));
+        root.setPadding(dp(16), dp(18), dp(16), dp(30));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ---- Hero header (keeps the original Vision Portal logo) ----
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable heroBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF24125C, 0xFF120A30, 0xFF1B0B42});
+        heroBg.setCornerRadius(dp(24));
+        heroBg.setStroke(dp(1), 0xFF4C35A6);
+        hero.setBackground(heroBg);
+        hero.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        heroLp.setMargins(0, 0, 0, dp(16));
+        hero.setLayoutParams(heroLp);
+        hero.setElevation(dp(6));
 
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -154,26 +186,39 @@ public class MainActivity extends Activity {
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.ic_vision_logo);
         logo.setContentDescription("Vision logo");
-        int logoSize = dp(56);
+        int logoSize = dp(66);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(logoSize, logoSize);
-        logoLp.setMargins(0, 0, dp(12), 0);
+        logoLp.setMargins(0, 0, dp(14), 0);
         headerRow.addView(logo, logoLp);
 
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
         title.setText("VISION");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 31);
         title.setTextColor(COL_NAVY);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
-        title.setLetterSpacing(0.12f);
-        headerRow.addView(title);
-        root.addView(headerRow);
+        title.setLetterSpacing(0.16f);
+        titleCol.addView(title);
+        TextView kicker = new TextView(this);
+        kicker.setText("VOICE ASSISTANT  •  HINGLISH + ENGLISH");
+        kicker.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        kicker.setTextColor(COL_CYAN);
+        kicker.setLetterSpacing(0.10f);
+        kicker.setPadding(0, dp(2), 0, 0);
+        titleCol.addView(kicker);
+        headerRow.addView(titleCol);
+        hero.addView(headerRow);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Voice assistant that answers only to its enrolled speaker");
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        subtitle.setText("Answers only to its enrolled speaker. Say \"Vision\" to wake — ask anything, "
+                + "or give a phone command. Pure actions stay silent; questions show the orb and blur.");
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f);
         subtitle.setTextColor(COL_MUTED);
-        subtitle.setPadding(0, 0, 0, dp(14));
-        root.addView(subtitle);
+        subtitle.setLineSpacing(0f, 1.16f);
+        subtitle.setPadding(0, dp(12), 0, 0);
+        hero.addView(subtitle);
+        root.addView(hero);
 
         // ---- Session card ----
         LinearLayout sessionCard = makeCard();
@@ -181,7 +226,10 @@ public class MainActivity extends Activity {
         sessionCard.addView(body("Wake word: \"Vision\" — no \"Hey\" needed. After waking, speak a command. "
                 + "Only your enrolled voice can control Vision. With no enrolled-user voice for 10 seconds, "
                 + "Vision sleeps and needs \"Vision\" again. Say \"stop vision\" or tap Stop to end the session. "
-                + "Delayed tasks work for up to 24 hours while the session is alive (no extra setting)."));
+                + "Delayed tasks work for up to 24 hours while the session is alive (no extra setting). "
+                + "The floating Vision orb appears for conversations (dimmed screen or corner mode inside "
+                + "apps/games) and animates while listening/thinking/speaking. Actions stay silent — "
+                + "interrupt Vision any time by just speaking while it talks."));
         statusView = new TextView(this);
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         statusView.setTextColor(COL_TEXT);
@@ -205,7 +253,7 @@ public class MainActivity extends Activity {
 
         // ---- Enrollment card ----
         LinearLayout enrollCard = makeCard();
-        enrollCard.addView(sectionTitle("1. Voice enrollment (required first)"));
+        enrollCard.addView(sectionTitle("1. Voice enrollment — say \"Hello\" ×3"));
         enrollInfoView = body("");
         enrollCard.addView(enrollInfoView);
 
@@ -214,7 +262,7 @@ public class MainActivity extends Activity {
         nameInput = makeEditText("Your name", InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_PERSON_NAME | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         enrollFields.addView(nameInput, editLp());
-        enrollBtn = makeButton("Record Enrollment (3 samples)", COL_BLUE, 0xFFFFFFFF);
+        enrollBtn = makeButton("Record enrollment — say \"Hello\" ×3", COL_BLUE, 0xFFFFFFFF);
         enrollBtn.setOnClickListener(v -> startEnrollment());
         enrollFields.addView(enrollBtn);
         enrollCard.addView(enrollFields);
@@ -251,6 +299,18 @@ public class MainActivity extends Activity {
         });
         addButton(permCard, "Grant All Files Access", v -> requestAllFiles());
         addButton(permCard, "Grant Contacts / SMS / Call / Camera", v -> requestExtraPermissions());
+        addButton(permCard, "Allow Display Over Other Apps (Vision orb)", v -> {
+            if (OrbOverlay.canDraw(this)) {
+                toast("Overlay permission is already granted.");
+            } else {
+                try {
+                    startActivity(OrbOverlay.settingsIntent(this));
+                    toast("Allow display over other apps so the Vision orb can appear.");
+                } catch (Throwable t) {
+                    toast("Couldn't open the overlay permission settings.");
+                }
+            }
+        });
         addButton(permCard, "Allow Modify System Settings (brightness)", v -> requestWriteSettings());
         addButton(permCard, "Disable Battery Optimization", v -> requestIgnoreBattery());
         root.addView(permCard);
@@ -310,6 +370,7 @@ public class MainActivity extends Activity {
         llmCheck.setText("Enable cloud brain for open-ended commands");
         llmCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         llmCheck.setTextColor(COL_TEXT);
+        llmCheck.setButtonTintList(ColorStateList.valueOf(0xFFA855F7));
         llmCheck.setPadding(0, dp(6), 0, 0);
         brainCard.addView(llmCheck);
 
@@ -361,26 +422,26 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFFFFFFFF);
-        bg.setCornerRadius(dp(16));
-        bg.setStroke(dp(1), 0xFFE2E8F0);
+        bg.setColor(COL_CARD);
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), COL_CARD_STROKE);
         card.setBackground(bg);
-        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setPadding(dp(17), dp(15), dp(17), dp(16));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, 0, dp(14));
+        lp.setMargins(0, 0, 0, dp(15));
         card.setLayoutParams(lp);
-        card.setElevation(dp(1));
+        card.setElevation(dp(2));
         return card;
     }
 
     private TextView sectionTitle(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
         tv.setTextColor(COL_NAVY);
         tv.setTypeface(null, android.graphics.Typeface.BOLD);
-        tv.setPadding(0, 0, 0, dp(6));
+        tv.setPadding(0, 0, 0, dp(7));
         return tv;
     }
 
@@ -389,7 +450,7 @@ public class MainActivity extends Activity {
         tv.setText(text);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f);
         tv.setTextColor(COL_TEXT);
-        tv.setLineSpacing(0f, 1.16f);
+        tv.setLineSpacing(0f, 1.18f);
         return tv;
     }
 
@@ -399,14 +460,14 @@ public class MainActivity extends Activity {
         et.setInputType(inputType);
         et.setSingleLine(true);
         et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        et.setTextColor(COL_TEXT);
-        et.setHintTextColor(0xFF8896A8);
+        et.setTextColor(COL_NAVY);
+        et.setHintTextColor(COL_HINT);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFFF1F5F9);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), 0xFFDCE4EE);
+        bg.setColor(COL_INPUT);
+        bg.setCornerRadius(dp(12));
+        bg.setStroke(dp(1), 0xFF44328A);
         et.setBackground(bg);
-        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+        et.setPadding(dp(13), dp(11), dp(13), dp(11));
         return et;
     }
 
@@ -425,9 +486,10 @@ public class MainActivity extends Activity {
         b.setTextColor(textColor);
         b.setTypeface(null, android.graphics.Typeface.BOLD);
         b.setBackgroundTintList(ColorStateList.valueOf(bgColor));
-        b.setPadding(dp(10), dp(8), dp(10), dp(8));
-        b.setMinHeight(dp(44));
+        b.setPadding(dp(12), dp(9), dp(12), dp(9));
+        b.setMinHeight(dp(46));
         b.setStateListAnimator(null);
+        b.setLetterSpacing(0.02f);
         return b;
     }
 
@@ -454,6 +516,7 @@ public class MainActivity extends Activity {
         boolean notif = Build.VERSION.SDK_INT < 33
                 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
         boolean acc = VisionAccessibilityService.isEnabled(this);
+        boolean overlay = OrbOverlay.canDraw(this);
         boolean files = PhoneActions.hasFileAccess(this);
         boolean writeSet = Settings.System.canWrite(this);
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -477,6 +540,7 @@ public class MainActivity extends Activity {
         sb.append("Mic: ").append(mic ? "OK" : "MISSING")
                 .append(" • Notifications: ").append(notif ? "OK" : "MISSING").append('\n');
         sb.append("Accessibility: ").append(acc ? "ON" : "OFF")
+                .append(" • Overlay (orb): ").append(overlay ? "ON" : "OFF")
                 .append(" • All files: ").append(files ? "ON" : "OFF").append('\n');
         sb.append("Modify settings: ").append(writeSet ? "ON" : "OFF")
                 .append(" • Battery opt off: ").append(battery ? "YES" : "NO").append('\n');
@@ -648,11 +712,11 @@ public class MainActivity extends Activity {
     private static boolean looksLikeEnrollmentPhrase(String transcript, String name) {
         String t = Wake.normalize(transcript);
         if (t.isEmpty()) return false;
-        String[] words = t.split("\\s+");
-        if (words.length < 2) return false;
-        if (t.contains("hello") || t.contains("helo") || t.contains("hallo")
-                || t.contains("vision") || t.contains("visual") || t.contains("wishing")
-                || t.contains("hay") || t.contains("hey")) {
+        // The whole enrollment phrase is just "Hello" (said 3 times, once per
+        // sample), so Vosk often returns a single word. Accept any greeting in
+        // the transcript, including one-word results.
+        if (t.matches("^(?:.*\\s)?(?:hello|helo|hallo|hlo|hello\\s+hello|hi|hay|hey|vision|visual"
+                + "|wishing|wejan)(?:\\s+.*)?$")) {
             return true;
         }
         // Be forgiving if Vosk mangled the phrase but clearly heard the user's name.
@@ -739,7 +803,7 @@ public class MainActivity extends Activity {
                     sims.append(String.format(Locale.US, "%.2f", s));
                     if (i < embeddings.size() - 1) sims.append(", ");
                 }
-                float threshold = Math.max(0.68f, Math.min(0.85f, minSim - 0.15f));
+                float threshold = Math.max(0.62f, Math.min(0.78f, minSim - 0.18f));
                 String encoded = VoicePrint.encode(centroid);
                 if (encoded == null || encoded.isEmpty()) throw new IOException("Could not encode voiceprint.");
 

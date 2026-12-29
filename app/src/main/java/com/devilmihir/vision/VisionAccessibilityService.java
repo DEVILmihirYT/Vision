@@ -69,9 +69,45 @@ public class VisionAccessibilityService extends AccessibilityService {
         instance = this;
     }
 
+    private volatile String fgPackage;
+
+    /** Latest foreground app package (from accessibility events), or null. */
+    public String getForegroundPackage() {
+        return fgPackage;
+    }
+
+    /** Foreground package guess usable even before any accessibility event arrived. */
+    public static String getForegroundPackageStatic(Context ctx) {
+        try {
+            VisionAccessibilityService a = getInstance();
+            if (a != null && a.fgPackage != null) return a.fgPackage;
+        } catch (Throwable ignored) {}
+        try {
+            android.app.ActivityManager am =
+                    (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                List<android.app.ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(1);
+                if (tasks != null && !tasks.isEmpty() && tasks.get(0).topActivity != null) {
+                    return tasks.get(0).topActivity.getPackageName();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Vision reads the tree on demand; no event processing needed.
+        try {
+            if (event == null) return;
+            int type = event.getEventType();
+            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+                CharSequence pkg = event.getPackageName();
+                if (pkg != null) fgPackage = pkg.toString();
+            }
+        } catch (Throwable ignored) {
+            // Reading the tree happens on demand; this only tracks the foreground app.
+        }
     }
 
     @Override
