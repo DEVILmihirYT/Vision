@@ -26,6 +26,7 @@ import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -81,6 +82,11 @@ public class MainActivity extends Activity {
     private TextView enrollInfoView;
     private TextView voiceInfoView;
     private TextView testResultView;
+    private TextView sensitivityLabel;
+    private SeekBar sensitivityBar;
+    private Button sensEasyBtn;
+    private Button sensBalBtn;
+    private Button sensStrictBtn;
     private TextView brainStatusView;
     private TextView pinStatusView;
     private TextView iconStatusView;
@@ -434,6 +440,54 @@ public class MainActivity extends Activity {
         testResultView = body("");
         testResultView.setPadding(0, dp(8), 0, 0);
         testCard.addView(testResultView);
+
+        sensitivityLabel = body("");
+        sensitivityLabel.setPadding(0, dp(12), 0, dp(4));
+        sensitivityLabel.setTextColor(COL_CYAN);
+        testCard.addView(sensitivityLabel);
+
+        sensitivityBar = new SeekBar(this);
+        sensitivityBar.setMax(40); // 0.35 .. 0.75 (step 0.01)
+        sensitivityBar.setProgressTintList(ColorStateList.valueOf(0xFFA855F7));
+        sensitivityBar.setThumbTintList(ColorStateList.valueOf(COL_CYAN));
+        sensitivityBar.setProgress(Math.max(0, Math.min(40, Math.round((prefs.getThreshold() - 0.35f) * 100f))));
+        sensitivityBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float val = 0.35f + progress * 0.01f;
+                if (fromUser) prefs.setThreshold(val);
+                updateSensitivityUi(val);
+            }
+
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                refreshStatus();
+            }
+        });
+        testCard.addView(sensitivityBar);
+
+        LinearLayout sensRow = new LinearLayout(this);
+        sensRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.setMargins(0, dp(8), 0, 0);
+        sensEasyBtn = makeButton("Easy 0.45", COL_LIGHT_BTN, COL_NAVY);
+        sensBalBtn = makeButton("Balanced 0.55", COL_LIGHT_BTN, COL_NAVY);
+        sensStrictBtn = makeButton("Strict 0.67", COL_LIGHT_BTN, COL_NAVY);
+        sensEasyBtn.setOnClickListener(v -> applySensitivity(0.45f));
+        sensBalBtn.setOnClickListener(v -> applySensitivity(0.55f));
+        sensStrictBtn.setOnClickListener(v -> applySensitivity(0.67f));
+        LinearLayout.LayoutParams sl1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sl1.setMargins(0, 0, dp(4), 0);
+        LinearLayout.LayoutParams sl2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sl2.setMargins(dp(2), 0, dp(2), 0);
+        LinearLayout.LayoutParams sl3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sl3.setMargins(dp(4), 0, 0, 0);
+        sensRow.addView(sensEasyBtn, sl1);
+        sensRow.addView(sensBalBtn, sl2);
+        sensRow.addView(sensStrictBtn, sl3);
+        testCard.addView(sensRow, srLp);
+        updateSensitivityUi(prefs.getThreshold());
         root.addView(testCard);
 
         // ---- 6. Cloud brain card ----
@@ -976,6 +1030,29 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void applySensitivity(float val) {
+        prefs.setThreshold(val);
+        if (sensitivityBar != null) {
+            sensitivityBar.setProgress(Math.max(0, Math.min(40, Math.round((val - 0.35f) * 100f))));
+        }
+        updateSensitivityUi(val);
+        refreshStatus();
+        toast("Voice sensitivity set to " + String.format(Locale.US, "%.2f", val));
+    }
+
+    private void updateSensitivityUi(float val) {
+        if (sensitivityLabel != null) {
+            sensitivityLabel.setText("Voice match threshold: "
+                    + String.format(Locale.US, "%.2f", val)
+                    + " (lower = wakes more easily • higher = stricter)");
+        }
+        if (sensEasyBtn != null && sensBalBtn != null && sensStrictBtn != null) {
+            sensEasyBtn.setBackgroundTintList(ColorStateList.valueOf(val <= 0.49f ? COL_VIOLET : COL_LIGHT_BTN));
+            sensBalBtn.setBackgroundTintList(ColorStateList.valueOf(val > 0.49f && val <= 0.60f ? COL_VIOLET : COL_LIGHT_BTN));
+            sensStrictBtn.setBackgroundTintList(ColorStateList.valueOf(val > 0.60f ? COL_VIOLET : COL_LIGHT_BTN));
+        }
+    }
+
     private void setSpeechRate(float rate) {
         prefs.setSpeechRate(rate);
         updateRateButtons();
@@ -1171,7 +1248,7 @@ public class MainActivity extends Activity {
                     sims.append(String.format(Locale.US, "%.2f", s));
                     if (i < embeddings.size() - 1) sims.append(", ");
                 }
-                float threshold = Math.max(0.62f, Math.min(0.78f, minSim - 0.18f));
+                float threshold = Math.max(0.45f, Math.min(0.56f, minSim - 0.25f));
                 String encoded = VoicePrint.encode(centroid);
                 if (encoded == null || encoded.isEmpty()) throw new IOException("Could not encode voiceprint.");
 

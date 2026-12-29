@@ -665,10 +665,11 @@ public class VisionService extends Service implements VisionHost {
     private void handlePartial(String partial, long nowMono) {
         if (awake || partial.isEmpty()) return;
         if (!Wake.contains(partial)) return;
-        if (nowMono - lastWakeAttemptMs < 1500L) return;
+        if (nowMono - lastWakeAttemptMs < 1200L) return;
         lastWakeAttemptMs = nowMono;
         float sim = verifySpeaker(WAKE_TAIL_SAMPLES);
-        if (sim >= 0 && sim >= prefs.getThreshold()) {
+        // Slightly relaxed gate on the short single wake word ("Vision" vs "Hello" enrollment).
+        if (sim >= 0 && sim >= prefs.getThreshold() * 0.90f) {
             prefs.setLastHeard(System.currentTimeMillis());
             wakeUp(nowMono);
         }
@@ -683,7 +684,7 @@ public class VisionService extends Service implements VisionHost {
         if (!awake) {
             if (!Wake.contains(trimmed)) return;
             float sim = verifySpeaker(FINAL_TAIL_SAMPLES);
-            if (sim < 0 || sim < prefs.getThreshold()) return;
+            if (sim < 0 || sim < prefs.getThreshold() * 0.90f) return;
             prefs.setLastHeard(System.currentTimeMillis());
             wakeUp(nowMono);
             String rest = Wake.remainderAfterWake(trimmed);
@@ -734,7 +735,7 @@ public class VisionService extends Service implements VisionHost {
     private boolean trackBargeVoice(long nowMono) {
         if (!awake || stopping || !running) return false;
         float sim = verifySpeaker(WAKE_TAIL_SAMPLES);
-        if (sim >= 0 && sim >= prefs.getThreshold() * 0.92f) {
+        if (sim >= 0 && sim >= prefs.getThreshold() * 0.88f) {
             lastUserVoiceMs = nowMono;
             prefs.setLastHeard(System.currentTimeMillis());
             if (!speech.isSpeaking()) return false;
@@ -758,7 +759,7 @@ public class VisionService extends Service implements VisionHost {
         String trimmed = text.trim();
         if (trimmed.isEmpty()) return false;
         float sim = verifySpeaker(FINAL_TAIL_SAMPLES);
-        if (sim < 0 || sim < prefs.getThreshold() * 0.92f) return false;
+        if (sim < 0 || sim < prefs.getThreshold() * 0.88f) return false;
         prefs.setLastHeard(System.currentTimeMillis());
         lastUserVoiceMs = nowMono;
         speech.cancelForBargeIn();

@@ -23,15 +23,30 @@ public final class Prefs {
     public String getVoiceprint() { return sp.getString("voiceprint", ""); }
 
     public float getThreshold() {
-        if (!sp.getBoolean("thresholdV2", false)) {
-            // One-time migration: old v1.2 thresholds (often 0.82+) made wake
-            // overly strict and missed real "Vision" utterances. Cap at 0.78.
-            float old = sp.getFloat("threshold", 0.82f);
-            float v = old > 0.01f ? Math.min(old, 0.78f) : 0.78f;
-            sp.edit().putFloat("threshold", v).putBoolean("thresholdV2", true).apply();
+        if (!sp.getBoolean("thresholdV3", false)) {
+            // One-time migration: enrolling on "Hello" and waking on "Vision"
+            // creates cross-word MFCC drift (often ~0.52-0.60). Cap at 0.55 so
+            // the enrolled user wakes reliably without re-enrolling.
+            float old = sp.getFloat("threshold", 0.67f);
+            float v = old > 0.01f ? Math.min(old, 0.55f) : 0.55f;
+            v = Math.max(0.40f, v);
+            sp.edit()
+                    .putFloat("threshold", v)
+                    .putBoolean("thresholdV2", true)
+                    .putBoolean("thresholdV3", true)
+                    .apply();
             return v;
         }
-        return sp.getFloat("threshold", 0.78f);
+        return sp.getFloat("threshold", 0.55f);
+    }
+
+    public void setThreshold(float threshold) {
+        float clamped = Math.max(0.35f, Math.min(0.80f, threshold));
+        sp.edit()
+                .putFloat("threshold", clamped)
+                .putBoolean("thresholdV2", true)
+                .putBoolean("thresholdV3", true)
+                .apply();
     }
 
     public boolean isEnrolled() { return !getVoiceprint().isEmpty(); }
@@ -42,6 +57,7 @@ public final class Prefs {
                 .putString("voiceprint", encodedVector)
                 .putFloat("threshold", threshold)
                 .putBoolean("thresholdV2", true)
+                .putBoolean("thresholdV3", true)
                 .putLong("enrolledAt", System.currentTimeMillis())
                 .apply();
     }

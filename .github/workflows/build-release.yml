@@ -103,12 +103,11 @@ jobs:
 
             **Download:** `Vision-${{ github.ref_name }}.apk` (arm64-v8a, Android 8.0+)
 
-            ### What's new in v1.3.2
-            - **Live Screen Vision:** Vision can now *see* what is happening on your screen (images, icons, games, videos, UI) using Android 11+ `AccessibilityService.takeScreenshot()` — **no MediaProjection popup**. Say **"screen pe kya chal raha hai"**, **"screen dekho"**, **"what is on my screen"**, or **"ye kya hai"**. Banking/UPI/password screens are blocked automatically for privacy.
-            - **Built-in `video-eye` v0.1.6 engine:** native Android port of `DEVILmihirYT/video-eye` v0.1.6 with fixed-interval sampling (`0.1s` default on short clips) and exact near-duplicate frame dropping (`mean_min=0.15`, `frac_min=0.0005`, `delta>18` vs last kept frame). Say **"watch screen 5 seconds"** (live screen motion) or **"latest video dekho"** / **"analyze video ..."** (saved video files via `MediaMetadataRetriever`, zero ffmpeg needed).
-            - **Smart multimodal routing:** requests carrying screenshots or `video-eye` frames automatically prefer your direct vision-capable endpoint (e.g. free Gemini / Groq vision), while text-only requests keep Colab GPT-OSS 20B primary.
-            - **Persistent signing support:** supports a consistent PKCS12 keystore from GitHub Secrets (`VISION_KEYSTORE_B64`, etc.) so future updates install smoothly over each other without `"App not installed"` signature conflicts.
-            - Keeps all v1.3.1 features: no 24h session option or Start/Stop buttons (auto-starts & runs continuously, 24h built in for delayed tasks), strictly `"Vision"`-only wake word, natural female HI/EN voices with picker, guided one-shot permissions, Quick Settings tile, boot auto-start, optional icon-free mode, silent Colab health checks, orb + blur + barge-in.
+            ### What's new in v1.3.3
+            - **Reliable wake fix:** calibrated speaker-verification threshold for cross-word matching (`"Hello"` enrollment → `"Vision"` wake word). One-time migration lowers overly strict thresholds (e.g. `0.67`) to `0.55` automatically, with a slightly relaxed `0.90×` gate on the short wake word.
+            - **Voice match sensitivity control:** added a live slider + `Easy 0.45` / `Balanced 0.55` / `Strict 0.67` presets right inside section 5 (**Speaker verification check**). Changes apply instantly with no restart.
+            - **Same persistent signing key:** installs directly over `v1.3.2` with zero uninstall needed.
+            - Keeps all v1.3.2 features: Live Screen Vision, built-in `video-eye v0.1.6`, natural female HI/EN voices, auto-start, strictly `"Vision"` wake word, orb + blur + barge-in, Quick Settings tile, boot auto-start, optional icon-free mode.
 
             ### Setup after install
             - **If upgrading from an older CI debug build** (`v1.1.1` / `v1.3.0` / `v1.3.1`): uninstall the old Vision app **once** first (older builds used random CI runner debug keys). With a persistent release secret configured, future updates install directly over each other.
