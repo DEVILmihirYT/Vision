@@ -681,10 +681,23 @@ public final class LlmBrain {
     // Endpoint discovery / failover
     // ---------------------------------------------------------------------
 
+    /** True for on-device llama-server URLs (127.0.0.1 / localhost). */
+    public static boolean isLocalUrl(String url) {
+        if (url == null) return false;
+        String u = url.trim().toLowerCase(Locale.ROOT);
+        return u.startsWith("http://127.0.0.1") || u.startsWith("http://localhost")
+                || u.startsWith("https://127.0.0.1") || u.startsWith("https://localhost");
+    }
+
     private Endpoint directEndpoint() {
+        String url = prefs.getLlmUrl();
         String key = prefs.getLlmKey();
+        if (isLocalUrl(url)) {
+            return new Endpoint(url, key == null || key.trim().isEmpty() ? "local" : key.trim(),
+                    prefs.getLlmModel(), false);
+        }
         if (key == null || key.trim().isEmpty()) return null;
-        return new Endpoint(prefs.getLlmUrl(), key.trim(), prefs.getLlmModel(), false);
+        return new Endpoint(url, key.trim(), prefs.getLlmModel(), false);
     }
 
     private Endpoint colabEndpointFromPrefs() {
@@ -1066,7 +1079,15 @@ public final class LlmBrain {
         body.put("temperature", 0.15);
         body.put("max_tokens", hasImgs ? 460 : 360);
         body.put("stream", true);
-        if (ep.colab || ep.model.toLowerCase(Locale.ROOT).contains("gpt-oss")) {
+        boolean localDirect = isLocalUrl(ep.url);
+        if (localDirect) {
+            // Qwen3 local llama-server: disable thinking trace so replies are fast & clean JSON.
+            try {
+                JSONObject kwargs = new JSONObject();
+                kwargs.put("enable_thinking", false);
+                body.put("chat_template_kwargs", kwargs);
+            } catch (Throwable ignored) {}
+        } else if (ep.colab || ep.model.toLowerCase(Locale.ROOT).contains("gpt-oss")) {
             // Low reasoning effort keeps GPT-OSS replies fast for voice commands.
             try { body.put("reasoning_effort", "low"); } catch (Throwable ignored) {}
         }

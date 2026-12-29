@@ -10,8 +10,8 @@ android {
         applicationId "com.devilmihir.vision"
         minSdk 26
         targetSdk 34
-        versionCode 9
-        versionName "1.3.3"
+        versionCode 10
+        versionName "1.3.4"
 
         // The phone build ships arm64-v8a native libraries (Vosk + JNA).
         ndk {

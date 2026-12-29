@@ -520,6 +520,14 @@ public class MainActivity extends Activity {
         modelInput = makeEditText("Direct model (default: " + Prefs.DEFAULT_LLM_MODEL + ")",
                 InputType.TYPE_CLASS_TEXT);
         brainCard.addView(modelInput, editLp());
+        addButton(brainCard, "Use local AntiGem AI (Qwen3-0.6B, 127.0.0.1:8080)", v -> {
+            llmCheck.setChecked(true);
+            discoveryInput.setText("");
+            urlInput.setText("http://127.0.0.1:8080/v1/chat/completions");
+            modelInput.setText("qwen3-0.6b");
+            keyInput.setText("local");
+            saveBrainSettings();
+        });
         addButton(brainCard, "Save brain settings", v -> saveBrainSettings());
         addButton(brainCard, "Check Colab connection now", v -> refreshDiscoveryNow());
         brainStatusView = body("");
@@ -1388,10 +1396,12 @@ public class MainActivity extends Activity {
         }
         String url = urlInput.getText().toString().trim();
         if (url.isEmpty()) url = Prefs.DEFAULT_LLM_URL;
-        if (!url.startsWith("https://")) {
-            toast("Endpoint URL must start with https://");
+        boolean localUrl = LlmBrain.isLocalUrl(url);
+        if (!url.startsWith("https://") && !localUrl) {
+            toast("Endpoint URL must start with https:// (or http://127.0.0.1 for local AntiGem AI)");
             return;
         }
+        if (localUrl && key.isEmpty()) key = "local";
         String model = modelInput.getText().toString().trim();
         if (model.isEmpty()) model = Prefs.DEFAULT_LLM_MODEL;
         String oldDiscovery = prefs.getDiscoveryUrl();

@@ -103,11 +103,11 @@ jobs:
 
             **Download:** `Vision-${{ github.ref_name }}.apk` (arm64-v8a, Android 8.0+)
 
-            ### What's new in v1.3.3
-            - **Reliable wake fix:** calibrated speaker-verification threshold for cross-word matching (`"Hello"` enrollment → `"Vision"` wake word). One-time migration lowers overly strict thresholds (e.g. `0.67`) to `0.55` automatically, with a slightly relaxed `0.90×` gate on the short wake word.
-            - **Voice match sensitivity control:** added a live slider + `Easy 0.45` / `Balanced 0.55` / `Strict 0.67` presets right inside section 5 (**Speaker verification check**). Changes apply instantly with no restart.
-            - **Same persistent signing key:** installs directly over `v1.3.2` with zero uninstall needed.
-            - Keeps all v1.3.2 features: Live Screen Vision, built-in `video-eye v0.1.6`, natural female HI/EN voices, auto-start, strictly `"Vision"` wake word, orb + blur + barge-in, Quick Settings tile, boot auto-start, optional icon-free mode.
+            ### What's new in v1.3.4
+            - **Local on-device AntiGem AI support:** allows `http://127.0.0.1` / `http://localhost` (strictly local only via `network_security_config.xml`; remote traffic remains HTTPS-only).
+            - **One-tap preset:** added **"Use local AntiGem AI (Qwen3-0.6B, 127.0.0.1:8080)"** button in section 6 (**Cloud brain**).
+            - **Fast Qwen3 replies:** sends `chat_template_kwargs.enable_thinking = false` to local `llama-server` so Qwen3-0.6B answers immediately without wasting tokens on thinking traces.
+            - **Same persistent signing key:** installs directly over `v1.3.2` / `v1.3.3` with zero uninstall needed.
 
             ### Setup after install
             - **If upgrading from an older CI debug build** (`v1.1.1` / `v1.3.0` / `v1.3.1`): uninstall the old Vision app **once** first (older builds used random CI runner debug keys). With a persistent release secret configured, future updates install directly over each other.
