@@ -2,6 +2,9 @@ package com.devilmihir.vision;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -40,8 +43,8 @@ public final class LlmBrain {
     private static final String TAG = "VisionLlm";
     private static final int MAX_ROUNDS = 4;
     private static final long DISCOVERY_FRESH_MS = 3 * 60 * 1000L;
-    private static final long DISCOVERY_RETRY_GAP_MS = 6000L;
-    private static final long COLAB_BACKOFF_MS = 20000L;
+    private static final long DISCOVERY_RETRY_GAP_MS = 4000L;
+    private static final long COLAB_BACKOFF_MS = 15000L;
     private static volatile long lastDiscoveryAttemptMs = 0L;
     private static volatile long lastColabFailureMs = 0L;
 
@@ -168,8 +171,8 @@ public final class LlmBrain {
     }
 
     private static final String SYSTEM_PROMPT =
-            "You are Vision, a fast Android voice assistant and answer engine. User speaks Hinglish or English; "
-            + "speech-to-text is lowercase and imperfect. Reply with ONLY one JSON object, no markdown: "
+            "You are Vision, a fast Android voice assistant and answer engine with a warm, natural female voice. "
+            + "User speaks Hinglish or English; speech-to-text is lowercase and imperfect. Reply with ONLY one JSON object, no markdown: "
             + "{\"say\":\"short natural spoken reply\",\"actions\":[{\"type\":\"...\"}]}.\n"
             + "You can answer any question using your knowledge and the internet. For current events, news, "
             + "facts you are unsure about, or when asked to search/check online, use web_search first; "
@@ -223,6 +226,10 @@ public final class LlmBrain {
             return;
         }
 
+        if (!isNetworkAvailable(ctx)) {
+            if (speak) speech.speak("Internet is offline right now.");
+            return;
+        }
         List<Endpoint> chain = buildChain();
         if (chain.isEmpty()) {
             if (colabCfg && !directCfg) {
@@ -623,17 +630,93 @@ public final class LlmBrain {
         return chain;
     }
 
+    /** True when the device has a working internet connection. */
+    public static boolean isNetworkAvailable(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    /**
+     * Silent background discovery + health check called periodically by
+     * VisionService. Reconnects automatically whenever Colab is live again,
+     * with zero prompts or user action.
+     */
+    public static void backgroundHealthCheck(Context ctx, Prefs prefs) {
+        if (!prefs.isLlmEnabled() || prefs.getDiscoveryUrl().isEmpty()) return;
+        if (!isNetworkAvailable(ctx)) {
+            prefs.setColabState("no internet");
+            return;
+        }
+        try {
+            lastDiscoveryAttemptMs = System.currentTimeMillis();
+            Discovered d = fetchDiscovered(prefs.getDiscoveryUrl());
+            if (d == null) {
+                prefs.setColabState("offline");
+                return;
+            }
+            if (!"ready".equalsIgnoreCase(d.status)) {
+                prefs.saveDiscovered("", "", "", d.status);
+                prefs.setColabState(d.status);
+                return;
+            }
+            prefs.saveDiscovered(d.url, d.key, d.model, "ready");
+            if (pingColabHealth(d.url)) {
+                lastColabFailureMs = 0L;
+                prefs.setColabState("ready");
+            } else {
+                prefs.setColabState("offline");
+            }
+        } catch (Throwable ignored) {
+            prefs.setColabState("offline");
+        }
+    }
+
+    private static boolean pingColabHealth(String chatUrl) {
+        HttpURLConnection conn = null;
+        try {
+            String healthUrl = chatUrl.replaceAll("/chat/completions/?$", "/health");
+            if (healthUrl.equals(chatUrl)) {
+                healthUrl = chatUrl.replaceAll("/+$", "") + "/health";
+            }
+            conn = (HttpURLConnection) new URL(healthUrl).openConnection();
+            conn.setConnectTimeout(2200);
+            conn.setReadTimeout(2500);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "Vision/1.3.1");
+            int code = conn.getResponseCode();
+            return code >= 200 && code < 300;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     /** Re-reads the discovery JSON. force=true bypasses the short throttle. */
     private void refreshDiscovery(boolean force) {
         String discUrl = prefs.getDiscoveryUrl();
         if (discUrl.isEmpty()) return;
         lastDiscoveryAttemptMs = System.currentTimeMillis();
+        prefs.setColabState("reconnecting");
         Discovered d = fetchDiscovered(discUrl);
-        if (d == null) return;
+        if (d == null) {
+            prefs.setColabState("offline");
+            return;
+        }
         if ("ready".equalsIgnoreCase(d.status)) {
             prefs.saveDiscovered(d.url, d.key, d.model, "ready");
+            prefs.setColabState("ready");
         } else {
             prefs.saveDiscovered("", "", "", d.status);
+            prefs.setColabState(d.status);
         }
     }
 
@@ -653,7 +736,10 @@ public final class LlmBrain {
                     return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
                             !prefs.getLlmKey().isEmpty());
                 }
-                if (ep.colab) lastColabFailureMs = 0L;
+                if (ep.colab) {
+                    lastColabFailureMs = 0L;
+                    prefs.setColabState("ready");
+                }
                 return new Outcome(content, 0, !prefs.getDiscoveryUrl().isEmpty(),
                         !prefs.getLlmKey().isEmpty());
             } catch (CancelledException ce) {
@@ -677,6 +763,7 @@ public final class LlmBrain {
             }
             if (ep.colab) {
                 lastColabFailureMs = System.currentTimeMillis();
+                prefs.setColabState("reconnecting");
                 refreshDiscovery(true);
                 Endpoint fresh = colabEndpointFromPrefs();
                 if (fresh != null && (!fresh.url.equals(ep.url)
@@ -684,6 +771,7 @@ public final class LlmBrain {
                     try {
                         String content = requestCompletion(fresh, userMsg, cb, epoch);
                         lastColabFailureMs = 0L;
+                        prefs.setColabState("ready");
                         chain.set(i, fresh);
                         return new Outcome(content, 0, true, !prefs.getLlmKey().isEmpty());
                     } catch (CancelledException ce) {
@@ -699,6 +787,9 @@ public final class LlmBrain {
                         Log.w(TAG, "colab retry error: " + t.getClass().getSimpleName());
                     }
                     lastColabFailureMs = System.currentTimeMillis();
+                    prefs.setColabState("offline");
+                } else {
+                    prefs.setColabState("offline");
                 }
                 chain.remove(i);
                 continue;
@@ -760,14 +851,22 @@ public final class LlmBrain {
         lastDiscoveryAttemptMs = System.currentTimeMillis();
         Discovered d = fetchDiscovered(discUrl);
         if (d == null) {
+            prefs.setColabState("offline");
             return "Could not reach the discovery URL. Check internet, or restart the Colab notebook.";
         }
         if (!"ready".equalsIgnoreCase(d.status)) {
             prefs.saveDiscovered("", "", "", d.status);
+            prefs.setColabState(d.status);
             return "Colab runtime status: " + d.status + " (not ready yet). Restart the notebook with Run all.";
         }
         prefs.saveDiscovered(d.url, d.key, d.model, "ready");
-        return "Colab core READY • model " + d.model + " • endpoint refresh saved on this phone.";
+        boolean alive = pingColabHealth(d.url);
+        prefs.setColabState(alive ? "ready" : "offline");
+        if (alive) {
+            lastColabFailureMs = 0L;
+            return "Colab core READY • model " + d.model + " • auto-reconnect active.";
+        }
+        return "Discovery found " + d.model + ", but the tunnel isn't responding right now (fallback will be used automatically).";
     }
 
     private String global(int action) {
@@ -813,8 +912,8 @@ public final class LlmBrain {
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         activeConn = conn;
         // Short timeouts keep Vision snappy: a dead Colab tunnel fails over quickly.
-        conn.setConnectTimeout(ep.colab ? 2500 : 6000);
-        conn.setReadTimeout(ep.colab ? 16000 : 22000);
+        conn.setConnectTimeout(ep.colab ? 2200 : 6000);
+        conn.setReadTimeout(ep.colab ? 15000 : 22000);
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         conn.setRequestProperty("Authorization", "Bearer " + ep.key);

@@ -3,6 +3,7 @@ package com.devilmihir.vision;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
+import android.media.AudioAttributes;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -11,30 +12,40 @@ import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
- * Natural bilingual TextToSpeech wrapper.
+ * Natural bilingual female TextToSpeech wrapper.
  *
- * Prefers the Google TTS engine and its highest-quality Hindi (hi-IN) and
- * Indian-English (en-IN) voices. Text is split by script (Devanagari vs Latin)
- * and each segment is spoken with the matching voice, so mixed Hindi + English
- * replies sound natural instead of being read by one mismatched voice.
+ * Prefers Google Speech Recognition & Synthesis (com.google.android.tts) and
+ * its highest-quality female Hindi (hi-IN) and Indian-English (en-IN) voices.
+ * Text is cleaned for natural delivery and split by script (Devanagari vs Latin)
+ * so mixed Hindi + English replies sound realistic instead of robotic.
  *
- * Also supports streaming: {@link #append(String)} queues extra text behind
- * what is already playing, letting the brain start speaking the first sentence
- * while the rest of the answer is still being generated.
- *
- * Tracks whether Vision is speaking so the microphone pipeline can ignore its
- * own voice (prevents self-triggering).
+ * Supports user voice overrides and live streaming via {@link #append(String)}.
  */
 public final class SpeechOutput {
     private static final int LANG_EN = 0;
     private static final int LANG_HI = 1;
 
+    private static final Pattern URL_PATTERN = Pattern.compile("https?://\\S+|www\\.\\S+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern MALE_WORD = Pattern.compile("(?i)(?:^|[^a-z])(?:male|man|boy|masculine)(?:$|[^a-z])");
+    private static final Pattern FEMALE_WORD = Pattern.compile("(?i)(?:^|[^a-z])(?:female|woman|girl|feminine)(?:$|[^a-z])");
+
+    // Verified Google TTS voice-code gender hints (used only when explicit
+    // #female/#male tags or features aren't present on the Voice object).
+    private static final String[] HI_FEMALE_CODES = {"hi-in-x-hia", "hi-in-x-hic", "hi-in-x-cfn"};
+    private static final String[] HI_MALE_CODES = {"hi-in-x-hid", "hi-in-x-hie"};
+    private static final String[] EN_IN_FEMALE_CODES = {"en-in-x-ena", "en-in-x-enc", "en-in-x-ahp", "en-in-x-cxx"};
+    private static final String[] EN_IN_MALE_CODES = {"en-in-x-end", "en-in-x-ene"};
+
+    private final Prefs prefs;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicInteger outstanding = new AtomicInteger(0);
     private TextToSpeech tts;
@@ -45,7 +56,9 @@ public final class SpeechOutput {
     private volatile long speakBudgetMs = 0L;
     private volatile int generation = 0;
     private volatile String pendingText = null;
-    private volatile String voiceInfo = "Preparing natural voice...";
+    private volatile String voiceInfo = "Preparing natural female voices...";
+    private volatile String hiVoiceLabel = "auto";
+    private volatile String enVoiceLabel = "auto";
     private volatile boolean muted = false;
     private volatile boolean interrupted = false;
     private volatile Runnable onSpeechStart;
@@ -57,6 +70,19 @@ public final class SpeechOutput {
     private Locale hiLocale = new Locale("hi", "IN");
     private Locale enLocale = new Locale("en", "IN");
     private int idSeq = 0;
+
+    /** Display entry for the settings voice picker. */
+    public static final class VoiceOption {
+        public final String name;
+        public final String label;
+        final int score;
+
+        VoiceOption(String name, String label, int score) {
+            this.name = name;
+            this.label = label;
+            this.score = score;
+        }
+    }
 
     private static final class Segment {
         final String text;
@@ -70,10 +96,11 @@ public final class SpeechOutput {
 
     public SpeechOutput(Context context) {
         final Context app = context.getApplicationContext();
+        this.prefs = new Prefs(app);
         String engine = pickEngine(app);
         TextToSpeech.OnInitListener init = status -> {
             if (status == TextToSpeech.SUCCESS) {
-                main.post(() -> setupVoicesAndResume());
+                main.post(this::setupVoicesAndResume);
             } else {
                 initFailed = true;
                 speaking = false;
@@ -92,6 +119,7 @@ public final class SpeechOutput {
             }
         }
         if (tts != null) {
+            applyAudioAttributes();
             tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override public void onStart(String utteranceId) {
                     if (belongsToCurrent(utteranceId)) speaking = true;
@@ -111,6 +139,17 @@ public final class SpeechOutput {
                 }
             });
         }
+    }
+
+    private void applyAudioAttributes() {
+        try {
+            if (tts == null) return;
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            tts.setAudioAttributes(attrs);
+        } catch (Throwable ignored) {}
     }
 
     private static String pickEngine(Context app) {
@@ -147,21 +186,16 @@ public final class SpeechOutput {
 
     private void setupVoicesAndResume() {
         try {
-            enVoice = pickBestVoice("en", "IN");
-            if (enVoice == null) enVoice = pickBestVoice("en", null);
-            hiVoice = pickBestVoice("hi", "IN");
-            if (hiVoice == null) hiVoice = pickBestVoice("hi", null);
-
+            applyAudioAttributes();
+            resolveVoices();
             int enRes = tts.setLanguage(enLocale);
             if (enRes == TextToSpeech.LANG_MISSING_DATA || enRes == TextToSpeech.LANG_NOT_SUPPORTED) {
                 enLocale = new Locale("en", "US");
                 tts.setLanguage(enLocale);
             }
-            tts.setSpeechRate(1.08f);
-            tts.setPitch(1.0f);
-            String hiName = hiVoice != null ? hiVoice.getName() : "system Hindi";
-            String enName = enVoice != null ? enVoice.getName() : "system English";
-            voiceInfo = "Natural voice ready • Hindi: " + hiName + " • English: " + enName;
+            tts.setSpeechRate(prefs.getSpeechRate());
+            // Keep pitch untouched (1.0) so neural female voices stay warm and human.
+            tts.setPitch(1.00f);
             ready = true;
             String pending = pendingText;
             pendingText = null;
@@ -173,7 +207,147 @@ public final class SpeechOutput {
         }
     }
 
-    private Voice pickBestVoice(String lang, String country) {
+    private void resolveVoices() {
+        String hiPref = prefs.getHiVoiceName();
+        String enPref = prefs.getEnVoiceName();
+        hiVoice = findVoiceByName(hiPref);
+        enVoice = findVoiceByName(enPref);
+        if (hiVoice == null) hiVoice = pickBestFemaleVoice("hi", "IN");
+        if (hiVoice == null) hiVoice = pickBestFemaleVoice("hi", null);
+        if (enVoice == null) enVoice = pickBestFemaleVoice("en", "IN");
+        if (enVoice == null) enVoice = pickBestFemaleVoice("en", null);
+
+        hiVoiceLabel = hiVoice != null ? describeVoice(hiVoice) : "system Hindi";
+        enVoiceLabel = enVoice != null ? describeVoice(enVoice) : "system English";
+        voiceInfo = "Hindi: " + hiVoiceLabel + " • English: " + enVoiceLabel;
+    }
+
+    public void reloadVoicesFromPrefs() {
+        main.post(() -> {
+            if (!ready || tts == null) return;
+            try {
+                resolveVoices();
+                tts.setSpeechRate(prefs.getSpeechRate());
+                tts.setPitch(1.00f);
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    public boolean isReady() {
+        return ready;
+    }
+
+    public String getHiVoiceLabel() {
+        return hiVoiceLabel;
+    }
+
+    public String getEnVoiceLabel() {
+        return enVoiceLabel;
+    }
+
+    public void speakSampleBilingual() {
+        beginNewTurn();
+        setMuted(false);
+        speak("नमस्ते! मैं आपकी असिस्टेंट हूँ। Hello, your natural Hindi and English female voice is ready.");
+    }
+
+    public List<VoiceOption> listVoicesForLang(String lang) {
+        List<VoiceOption> out = new ArrayList<>();
+        if (!ready || tts == null) return out;
+        try {
+            Set<Voice> all = tts.getVoices();
+            if (all == null || all.isEmpty()) return out;
+            for (Voice v : all) {
+                if (v == null || v.getLocale() == null) continue;
+                Locale loc = v.getLocale();
+                if (!lang.equalsIgnoreCase(loc.getLanguage())) continue;
+                int s = scoreFemaleVoice(v, lang, "IN".equalsIgnoreCase(loc.getCountry()) ? "IN" : null);
+                out.add(new VoiceOption(v.getName(), describeVoice(v), s));
+            }
+            Collections.sort(out, Comparator.comparingInt((VoiceOption o) -> o.score).reversed());
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private Voice findVoiceByName(String name) {
+        if (name == null || name.isEmpty() || tts == null) return null;
+        try {
+            Set<Voice> all = tts.getVoices();
+            if (all == null) return null;
+            for (Voice v : all) {
+                if (v != null && name.equals(v.getName())) return v;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static int detectGenderHint(Voice v) {
+        // Returns +1 for female, -1 for male, 0 for unknown.
+        String name = v.getName() == null ? "" : v.getName().toLowerCase(Locale.ROOT);
+        StringBuilder feat = new StringBuilder();
+        try {
+            Set<String> features = v.getFeatures();
+            if (features != null) {
+                for (String f : features) {
+                    if (f != null) feat.append(' ').append(f.toLowerCase(Locale.ROOT));
+                }
+            }
+        } catch (Throwable ignored) {}
+        String combined = name + " " + feat;
+        // Explicit female/male markers always win.
+        if (FEMALE_WORD.matcher(combined).find()) return 1;
+        if (MALE_WORD.matcher(combined).find()) return -1;
+
+        for (String code : HI_FEMALE_CODES) {
+            if (name.startsWith(code)) return 1;
+        }
+        for (String code : HI_MALE_CODES) {
+            if (name.startsWith(code)) return -1;
+        }
+        for (String code : EN_IN_FEMALE_CODES) {
+            if (name.startsWith(code)) return 1;
+        }
+        for (String code : EN_IN_MALE_CODES) {
+            if (name.startsWith(code)) return -1;
+        }
+        return 0;
+    }
+
+    private static int scoreFemaleVoice(Voice v, String lang, String country) {
+        Locale loc = v.getLocale();
+        int score = v.getQuality();
+        int gender = detectGenderHint(v);
+        if (gender > 0) score += 240;
+        else if (gender < 0) score -= 240;
+
+        String name = v.getName() == null ? "" : v.getName().toLowerCase(Locale.ROOT);
+        // Network/neural voices sound far more natural and human than compact offline ones.
+        if (v.isNetworkConnectionRequired()) score += 65;
+        if (name.contains("neural") || name.contains("wavenet") || name.contains("studio")) score += 35;
+        if (name.contains("network")) score += 20;
+        if (loc != null && "IN".equalsIgnoreCase(loc.getCountry())) score += 30;
+        if (country != null && loc != null && country.equalsIgnoreCase(loc.getCountry())) score += 15;
+        if (name.contains("low")) score -= 45;
+        if (name.contains("local") && v.getQuality() <= Voice.QUALITY_NORMAL) score -= 20;
+        return score;
+    }
+
+    private static String describeVoice(Voice v) {
+        String name = v.getName() == null ? "unknown" : v.getName();
+        int gender = detectGenderHint(v);
+        String g = gender > 0 ? "Female" : (gender < 0 ? "Male" : "Voice");
+        String mode = v.isNetworkConnectionRequired() ? "HD online" : "Offline";
+        String qual;
+        int q = v.getQuality();
+        if (q >= Voice.QUALITY_VERY_HIGH) qual = "Very High";
+        else if (q >= Voice.QUALITY_HIGH) qual = "High";
+        else if (q >= Voice.QUALITY_NORMAL) qual = "Normal";
+        else qual = "Low";
+        String loc = v.getLocale() != null ? v.getLocale().toLanguageTag() : "";
+        return g + " • " + loc + " • " + mode + " (" + qual + ") — " + name;
+    }
+
+    private Voice pickBestFemaleVoice(String lang, String country) {
         try {
             Set<Voice> all = tts.getVoices();
             if (all == null || all.isEmpty()) return null;
@@ -184,13 +358,7 @@ public final class SpeechOutput {
                 Locale loc = v.getLocale();
                 if (!lang.equalsIgnoreCase(loc.getLanguage())) continue;
                 if (country != null && !country.equalsIgnoreCase(loc.getCountry())) continue;
-                int score = v.getQuality();
-                // Google's network voices are the most natural (neural) ones.
-                if (v.isNetworkConnectionRequired()) score += 60;
-                if (loc.getCountry() != null && loc.getCountry().equalsIgnoreCase("IN")) score += 25;
-                String name = v.getName() == null ? "" : v.getName().toLowerCase(Locale.ROOT);
-                if (name.contains("neural") || name.contains("network")) score += 20;
-                if (name.contains("low")) score -= 40;
+                int score = scoreFemaleVoice(v, lang, country);
                 if (score > bestScore) {
                     bestScore = score;
                     best = v;
@@ -200,6 +368,35 @@ public final class SpeechOutput {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** Cleans URLs, markdown and stray symbols so TTS sounds natural instead of robotic. */
+    private static String cleanForSpeech(String raw) {
+        if (raw == null) return "";
+        String s = URL_PATTERN.matcher(raw).replaceAll(" ");
+        s = s.replaceAll("[`*_#~]", " ");
+        s = s.replace(" & ", " and ");
+        s = s.replace("•", ", ");
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            // Keep Devanagari, Latin, digits, whitespace, and natural sentence punctuation.
+            boolean keep = Character.isLetterOrDigit(cp)
+                    || Character.isWhitespace(cp)
+                    || (cp >= 0x0900 && cp <= 0x097F)
+                    || (cp >= 0xA8E0 && cp <= 0xA8FF)
+                    || (cp >= 0x1CD0 && cp <= 0x1CFF)
+                    || cp == '.' || cp == ',' || cp == '!' || cp == '?'
+                    || cp == ':' || cp == ';' || cp == '\'' || cp == '"'
+                    || cp == '-' || cp == '(' || cp == ')' || cp == '%';
+            if (keep) out.appendCodePoint(cp);
+            else out.append(' ');
+        }
+        return out.toString()
+                .replaceAll("\\s+", " ")
+                .replaceAll("\\s+([,.!?\u0964:;])", "$1")
+                .trim();
     }
 
     /** Splits mixed Hindi/English text into script-homogeneous segments. */
@@ -253,7 +450,6 @@ public final class SpeechOutput {
         String id = "v" + gen + "-" + (idSeq++);
         int r = tts.speak(seg.text, mode, null, id);
         if (r == TextToSpeech.ERROR) {
-            // Retry once with a plain language setting if a specific voice was rejected.
             try {
                 tts.setLanguage(seg.lang == LANG_HI ? hiLocale : enLocale);
                 tts.speak(seg.text, mode, null, "v" + gen + "-" + (idSeq++));
@@ -262,7 +458,7 @@ public final class SpeechOutput {
     }
 
     private static long budgetFor(int length) {
-        return Math.max(4000L, Math.min(120000L, length * 115L + 4000L));
+        return Math.max(4000L, Math.min(120000L, length * 120L + 4000L));
     }
 
     /** Called at the start of every fresh user turn so barge-in suppression is lifted. */
@@ -272,7 +468,8 @@ public final class SpeechOutput {
 
     public void speak(final String text) {
         if (text == null || text.trim().isEmpty()) return;
-        final String clean = text.trim();
+        final String clean = cleanForSpeech(text);
+        if (clean.isEmpty()) return;
         if (interrupted) return;
         if (muted && !likelyError(clean)) return;
         speakBudgetMs = budgetFor(clean.length());
@@ -330,7 +527,8 @@ public final class SpeechOutput {
     public void append(final String text) {
         if (text == null || text.trim().isEmpty()) return;
         if (interrupted) return;
-        final String clean = text.trim();
+        final String clean = cleanForSpeech(text);
+        if (clean.isEmpty()) return;
         speakBudgetMs = Math.max(speakBudgetMs, budgetFor(clean.length()));
         main.post(() -> {
             if (initFailed) return;
@@ -357,7 +555,6 @@ public final class SpeechOutput {
             return;
         }
         try {
-            // Invalidate callbacks from any earlier utterance before stopping it.
             int newGen = generation + 1;
             generation = newGen;
             try { tts.stop(); } catch (Throwable ignored) {}
@@ -399,11 +596,6 @@ public final class SpeechOutput {
     // Barge-in support
     // ---------------------------------------------------------------------
 
-    /**
-     * Pauses the current utterance the moment verified user speech is heard.
-     * The queue is kept so a plain "continue" can resume it later; the
-     * interrupted reply is not auto-resumed (the user's new words win).
-     */
     public void pauseForBargeIn() {
         interrupted = true;
         generation++;
@@ -416,7 +608,6 @@ public final class SpeechOutput {
         });
     }
 
-    /** Fully cancels the current utterance (used once the interrupting sentence is final). */
     public void cancelForBargeIn() {
         interrupted = true;
         generation++;

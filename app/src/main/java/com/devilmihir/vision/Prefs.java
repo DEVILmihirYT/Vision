@@ -156,4 +156,58 @@ public final class Prefs {
     public boolean isModelReady() { return sp.getBoolean("modelReady", false); }
 
     public void setModelReady(boolean value) { sp.edit().putBoolean("modelReady", value).apply(); }
+
+    // ---- Setup / auto-start / icon visibility ----
+    public boolean isSetupDone() { return sp.getBoolean("setupDone", false); }
+
+    public void setSetupDone(boolean value) { sp.edit().putBoolean("setupDone", value).apply(); }
+
+    public boolean isUserStopped() { return sp.getBoolean("userStopped", false); }
+
+    public void setUserStopped(boolean value) { sp.edit().putBoolean("userStopped", value).apply(); }
+
+    public boolean isIconHidden() { return sp.getBoolean("iconHidden", false); }
+
+    public void setIconHidden(boolean value) { sp.edit().putBoolean("iconHidden", value).apply(); }
+
+    // ---- Voice preferences (female natural HI/EN voices) ----
+    public String getHiVoiceName() {
+        String v = sp.getString("hiVoiceName", "");
+        return v == null ? "" : v.trim();
+    }
+
+    public void setHiVoiceName(String name) {
+        sp.edit().putString("hiVoiceName", name == null ? "" : name.trim()).apply();
+    }
+
+    public String getEnVoiceName() {
+        String v = sp.getString("enVoiceName", "");
+        return v == null ? "" : v.trim();
+    }
+
+    public void setEnVoiceName(String name) {
+        sp.edit().putString("enVoiceName", name == null ? "" : name.trim()).apply();
+    }
+
+    public float getSpeechRate() {
+        float r = sp.getFloat("speechRate", 1.00f);
+        if (r < 0.85f) return 0.85f;
+        if (r > 1.25f) return 1.25f;
+        return r;
+    }
+
+    public void setSpeechRate(float rate) {
+        float clamped = Math.max(0.85f, Math.min(1.25f, rate));
+        sp.edit().putFloat("speechRate", clamped).apply();
+    }
+
+    // ---- Colab live state (updated silently in background) ----
+    public String getColabState() {
+        String s = sp.getString("colabState", "");
+        return s == null ? "" : s.trim();
+    }
+
+    public void setColabState(String state) {
+        sp.edit().putString("colabState", state == null ? "" : state.trim()).apply();
+    }
 }

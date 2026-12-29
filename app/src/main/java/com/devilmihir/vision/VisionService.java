@@ -32,25 +32,29 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The 24-hour listening session.
+ * Always-ready Vision listening service.
  *
  * Pipeline: AudioRecord 16 kHz -> ring buffer (for voiceprint) -> 2:1 downsample
  * to 8 kHz -> Vosk Indian-English recognizer (8 kHz model).
  *
- * State machine: sleeping -> "Vision" + enrolled speaker -> awake ->
- * commands (each speaker-verified) -> 10 s without verified user voice -> sleeping.
- * Delayed/waiting tasks (up to 24 h) run through the persisted TaskScheduler
- * even while Vision is asleep. Session stops at 24 h, on "stop vision", from
- * the notification, or in-app Stop.
+ * State machine: sleeping -> "Vision" (not "Hey Vision") + enrolled speaker ->
+ * awake -> commands (each speaker-verified) -> 10 s without verified user voice
+ * -> sleeping. Runs continuously until stopped via "stop vision", notification
+ * Stop, or the Quick Settings tile. Delayed/waiting tasks (built-in max 24 h)
+ * run through the persisted TaskScheduler even while Vision is asleep.
  */
 public class VisionService extends Service implements VisionHost {
     private static final String TAG = "VisionService";
     public static final String ACTION_START = "com.devilmihir.vision.action.START";
     public static final String ACTION_STOP = "com.devilmihir.vision.action.STOP";
+    public static final String ACTION_PAUSE_FOR_ENROLL = "com.devilmihir.vision.action.PAUSE_FOR_ENROLL";
+    public static final String ACTION_RELOAD_VOICE = "com.devilmihir.vision.action.RELOAD_VOICE";
 
     private static final String CHANNEL_ID = "vision_session";
     private static final int NOTIF_ID = 1001;
-    public static final long SESSION_MAX_MS = 24L * 60L * 60L * 1000L;
+    private static final long WAKELOCK_CHUNK_MS = 4L * 60L * 60L * 1000L;
+    private static final long WAKELOCK_RENEW_MS = 30L * 60L * 1000L;
+    private static final long COLAB_CHECK_MS = 3L * 60L * 1000L;
     private static final long SLEEP_TIMEOUT_MS = 10_000L;
     private static final int WAKE_TAIL_SAMPLES = AudioUtil.SAMPLE_RATE * 5 / 2;  // 2.5 s
     private static final int FINAL_TAIL_SAMPLES = AudioUtil.SAMPLE_RATE * 4;     // 4 s
@@ -78,11 +82,36 @@ public class VisionService extends Service implements VisionHost {
     private volatile boolean awake = false;
     private volatile boolean processing = false;
     private volatile boolean sessionStarted = false;
-    private volatile long sessionStartMs = 0L;      // wall clock, for display
-    private volatile long sessionStartMono = 0L;    // monotonic, for the 24 h cap
+    private volatile long sessionStartMs = 0L;      // wall clock, for diagnostics
+    private volatile long sessionStartMono = 0L;
     private volatile long lastUserVoiceMs = 0L;
     private long lastWakeAttemptMs = 0L;            // audio thread only
     private volatile boolean bargeInArmed = false;
+
+    private final Runnable wakeLockRenewer = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || stopping) return;
+            acquireWakeLock();
+            mainHandler.postDelayed(this, WAKELOCK_RENEW_MS);
+        }
+    };
+
+    private final Runnable colabChecker = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || stopping) return;
+            if (prefs.isLlmEnabled() && !prefs.getDiscoveryUrl().isEmpty()) {
+                Thread t = new Thread(() -> {
+                    LlmBrain.backgroundHealthCheck(VisionService.this, prefs);
+                    mainHandler.post(VisionService.this::updateNotification);
+                }, "VisionColabCheck");
+                t.setDaemon(true);
+                t.start();
+            }
+            mainHandler.postDelayed(this, COLAB_CHECK_MS);
+        }
+    };
 
     private Thread audioThread;
     private volatile AudioRecord audioRecord;
@@ -146,13 +175,30 @@ public class VisionService extends Service implements VisionHost {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            prefs.setUserStopped(true);
             stopByUser("Stopping Vision.");
             return START_NOT_STICKY;
         }
+        if (ACTION_PAUSE_FOR_ENROLL.equals(action)) {
+            stopQuietForEnroll();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_RELOAD_VOICE.equals(action)) {
+            if (speech != null) speech.reloadVoicesFromPrefs();
+            updateNotification();
+            return sessionStarted ? START_STICKY : START_NOT_STICKY;
+        }
+        if (intent == null && prefs.isUserStopped()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        prefs.setUserStopped(false);
         if (!sessionStarted) {
             startSession();
+        } else {
+            updateNotification();
         }
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     @Override
@@ -190,8 +236,13 @@ public class VisionService extends Service implements VisionHost {
         prefs.setModelReady(false);
         prefs.setLastError("");
         acquireWakeLock();
+        mainHandler.removeCallbacks(wakeLockRenewer);
+        mainHandler.postDelayed(wakeLockRenewer, WAKELOCK_RENEW_MS);
+        mainHandler.removeCallbacks(colabChecker);
+        mainHandler.postDelayed(colabChecker, 15_000L);
         scheduler.start(this::onScheduledTaskDue);
         updateNotification();
+        VisionTileService.requestRefresh(this);
 
         audioThread = new Thread(this::audioLoop, "VisionAudio");
         audioThread.start();
@@ -200,6 +251,10 @@ public class VisionService extends Service implements VisionHost {
     @Override
     public void onDestroy() {
         running = false;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(wakeLockRenewer);
+            mainHandler.removeCallbacks(colabChecker);
+        }
         try { if (scheduler != null) scheduler.stop(false); } catch (Throwable ignored) {}
         try { if (orb != null) orb.hide(0L); } catch (Throwable ignored) {}
         if (audioThread != null) {
@@ -228,6 +283,7 @@ public class VisionService extends Service implements VisionHost {
             prefs.setSleeping(true);
             prefs.setSessionStart(0L);
         } catch (Throwable ignored) {}
+        VisionTileService.requestRefresh(this);
         try { stopForeground(true); } catch (Throwable ignored) {}
         super.onDestroy();
     }
@@ -236,9 +292,11 @@ public class VisionService extends Service implements VisionHost {
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (pm == null) return;
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vision:session");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire(SESSION_MAX_MS + 5 * 60 * 1000L);
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vision:assistant");
+                wakeLock.setReferenceCounted(false);
+            }
+            wakeLock.acquire(WAKELOCK_CHUNK_MS);
         } catch (Throwable ignored) {}
     }
 
@@ -249,15 +307,16 @@ public class VisionService extends Service implements VisionHost {
     private void createChannel() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
-        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Vision session",
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Vision assistant",
                 NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("Shows Vision's 24-hour listening session");
+        ch.setDescription("Keeps Vision listening in the background");
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
     }
 
     private Notification buildNotification(String title, String text) {
-        Intent open = new Intent(this, MainActivity.class);
+        Intent open = new Intent(this, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -276,7 +335,8 @@ public class VisionService extends Service implements VisionHost {
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Vision", stopIntent);
+                .addAction(android.R.drawable.ic_menu_preferences, "Settings", contentIntent)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent);
         return b.build();
     }
 
@@ -303,15 +363,16 @@ public class VisionService extends Service implements VisionHost {
             if (!sessionStarted) return;
             String title = awake ? "Vision is awake — listening"
                     : "Vision is sleeping — say \"Vision\"";
-            long elapsed = Math.max(0L, System.currentTimeMillis() - sessionStartMs);
-            long left = Math.max(0L, SESSION_MAX_MS - elapsed);
-            long totalMin = left / 60000L;
-            String time = String.format(Locale.US, "%dh %02dm", totalMin / 60, totalMin % 60);
-            String text = "Time left: " + time + " (24h max) • Enrolled speaker only";
+            StringBuilder text = new StringBuilder("Speaker verified • Female voice (HI/EN)");
+            if (prefs.isLlmEnabled() && !prefs.getDiscoveryUrl().isEmpty()) {
+                String cs = prefs.getColabState();
+                if ("ready".equalsIgnoreCase(cs)) text.append(" • Colab live");
+                else if (!prefs.getLlmKey().isEmpty()) text.append(" • Fallback ready");
+            }
             int scheduled = scheduler == null ? 0 : scheduler.count();
-            if (scheduled > 0) text += " • " + scheduled + " scheduled";
+            if (scheduled > 0) text.append(" • ").append(scheduled).append(" scheduled");
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null) nm.notify(NOTIF_ID, buildNotification(title, text));
+            if (nm != null) nm.notify(NOTIF_ID, buildNotification(title, text.toString()));
         } catch (Throwable ignored) {}
     }
 
@@ -356,12 +417,6 @@ public class VisionService extends Service implements VisionHost {
             while (running) {
                 int n = rec.read(buf, 0, CHUNK);
                 long nowMono = SystemClock.elapsedRealtime();
-
-                // 24-hour hard cap.
-                if (nowMono - sessionStartMono >= SESSION_MAX_MS) {
-                    mainHandler.post(this::stopByTimeLimit);
-                    break;
-                }
 
                 if (n < 0) {
                     readErrors++;
@@ -655,6 +710,7 @@ public class VisionService extends Service implements VisionHost {
         lastUserVoiceMs = nowMono;
         prefs.setSleeping(false);
         updateNotification();
+        VisionTileService.requestRefresh(this);
         // Wake reacts with a tiny chime only: no speech and no orb until the
         // user actually asks something conversational.
         playWakeCue();
@@ -759,6 +815,7 @@ public class VisionService extends Service implements VisionHost {
         processor.clearPending();
         prefs.setSleeping(true);
         updateNotification();
+        VisionTileService.requestRefresh(this);
         try { speech.stop(); } catch (Throwable ignored) {}
         try { orb.hide(120L); } catch (Throwable ignored) {}
         orbShownAtMs = 0L;
@@ -869,35 +926,37 @@ public class VisionService extends Service implements VisionHost {
         stopping = true;
         running = false;
         awake = false;
+        mainHandler.removeCallbacks(wakeLockRenewer);
+        mainHandler.removeCallbacks(colabChecker);
+        prefs.setUserStopped(true);
         prefs.setRunning(false);
         prefs.setSleeping(true);
         try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         processor.clearPending();
         hideOrbNow();
+        VisionTileService.requestRefresh(this);
         speech.beginNewTurn();
         speech.speak(message);
         mainHandler.postDelayed(() -> {
             try { stopForeground(true); } catch (Throwable ignored) {}
             stopSelf();
-        }, 2200L);
+        }, 2000L);
     }
 
-    private void stopByTimeLimit() {
+    private void stopQuietForEnroll() {
         if (stopping) return;
         stopping = true;
         running = false;
         awake = false;
+        mainHandler.removeCallbacks(wakeLockRenewer);
+        mainHandler.removeCallbacks(colabChecker);
         prefs.setRunning(false);
         prefs.setSleeping(true);
-        try { if (scheduler != null) scheduler.stop(true); } catch (Throwable ignored) {}
         processor.clearPending();
         hideOrbNow();
-        speech.beginNewTurn();
-        speech.speak("Twenty four hours complete. Stopping Vision.");
-        mainHandler.postDelayed(() -> {
-            try { stopForeground(true); } catch (Throwable ignored) {}
-            stopSelf();
-        }, 2800L);
+        VisionTileService.requestRefresh(this);
+        try { stopForeground(true); } catch (Throwable ignored) {}
+        stopSelf();
     }
 
     private void failSession(String message) {

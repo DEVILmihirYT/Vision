@@ -3,10 +3,12 @@
 **Vision** is a voice-controlled Android assistant that answers only to its enrolled speaker.
 
 - 🎙️ **First-run enrollment:** say **"Hello" three times**. Vision builds a voiceprint on the phone and checks every wake word / command against it.
-- 🌙 **Wake & sleep:** wake with **"Vision"** (or **"Hey Vision"**) — Vision replies with a short chime, no "Yes?" speech. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** silently. Wake variants ("visio", "wision", etc.) and a relaxed one-time threshold migration make wake more reliable; Vosk partial results are used so a sentence does not need a perfect final pause.
-- 🎨 **Vision orb (v1.3.0):** for questions/conversation the **Vision Portal plasma-ring orb** floats over the screen and blurs/darkens the background (Android 12+ real blur). The ring waves with your live mic level while listening and animates while thinking/speaking. Pure phone actions stay completely silent and show **no orb**. When you are inside another app or game, the orb shrinks into a small **corner orb** so you can keep using the app while talking.
+- 🌙 **Wake & sleep:** wake word is strictly **"Vision"** (**"Hey Vision"**, **"Hi Vision"** and **"Ok Vision"** are ignored). Vision replies with a short chime, no "Yes?" speech. If no enrolled-user voice is heard for **10 seconds**, Vision goes back to **sleep mode** silently.
+- 🎙️ **Natural female voices (HI + EN):** automatically prefers Google Speech Recognition & Synthesis HD/neural **female** voices for both Hindi (`hi-IN`) and Indian-English (`en-IN`), with natural pitch (`1.00`), speed presets, speech cleanup, a voice picker, and a bilingual sample test button.
+- 🎨 **Vision orb:** for questions/conversation the **Vision Portal plasma-ring orb** floats over the screen and blurs/darkens the background (Android 12+ real blur). The ring waves with your live mic level while listening and animates while thinking/speaking. Pure phone actions stay completely silent and show **no orb**. When you are inside another app or game, the orb shrinks into a small **corner orb**.
 - 🛑 **Barge-in:** while Vision is answering you, just start speaking — it stops its own voice immediately, listens to your new sentence and replies to that instead.
-- ⏱️ **Up to 24 hours:** runs as a foreground service with microphone + wake lock for up to 24 hours or until you say **"stop vision"** (or tap Stop). Delayed/waiting tasks are built in (no setting) and can run up to the 24-hour session limit.
+- ⚡ **Setup once, always ready (no 24h session option):** Vision auto-starts once voice is enrolled and Microphone permission is granted — no Start/Stop buttons and no 24-hour session cap. Runs continuously until you say **"stop vision"**, tap **Stop** in the notification, or toggle the **Vision Quick Settings tile**. Delayed/waiting tasks (up to 24h) remain built in automatically with no setting.
+- 🧩 **Icon-free mode + boot auto-start:** optionally hide Vision's launcher icon after setup while keeping it removable in **Settings → Apps → Vision** (reopen via notification **Settings**, Quick Settings tile, or **"open vision settings"**). Restarts automatically after reboot/update (with Android 14/15 fallback notification if needed).
 - 📴 **Offline speech:** bundled **Vosk** Indian-English model (8 kHz) — no internet needed for wake word, enrollment or built-in commands. A no-final safety net treats a settled partial as the full sentence after ~1.8 s, so long sentences are heard even when Vosk never emits a final result.
 - 🧠 **Offline rules + optional free cloud brain:** common Hinglish/English commands work offline; open-ended commands can use a self-hosted **GPT-OSS 20B Colab brain** (auto-discovery, auto-refresh, live SSE streaming pass-through) and/or any OpenAI-compatible endpoint with a **free API key you enter in the app**. Vision never depends on Colab — without it, offline rules + your fallback key still work.
 - 🔐 **Saved mobile PIN unlock + one-time secrets:** save your numeric phone PIN encrypted with Android Keystore and say **"unlock phone"** on the lock screen. For a bank OTP/password, tap the field and say **"type otp 123456"** or **"type password ..."** — Vision types it once and never stores, speaks, logs or sends it to any AI.
@@ -19,7 +21,7 @@
 
 Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/releases/latest)**:
 
-- `Vision-v1.3.0.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. Adds the floating Vision orb with background blur and live waves, corner mode inside apps/games, barge-in, silent pure actions, more reliable wake/full-sentence capture, streaming replies and the dark cosmic UI (same Vision Portal logo).
+- `Vision-v1.3.1.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. Removes the 24h session option & Start/Stop buttons (auto-starts and runs continuously; 24h remains built in only for waiting tasks), adds guided one-shot permissions, strict `"Vision"`-only wake word, natural female HI/EN voice picker & tuning, silent Colab health checks, Quick Settings tile, boot auto-start, and optional icon-free setup.
 - Minimum tested target: Android 15 (moto g35 5G class device).
 
 ## First-time setup
@@ -29,18 +31,12 @@ Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/rel
 3. **Voice enrollment (section 1):** type your name, tap **Record Enrollment (3 samples)**, and say
    **"Hello"** three times (4 seconds per sample).
    Vision checks the phrase with the offline recognizer and saves your voiceprint locally.
-4. Tap the permission buttons in **section 2**:
-   - **Grant Microphone + Notifications**
-   - **Enable Accessibility Service** → find **Vision phone control** and turn it on
-   - **Grant All Files Access** → allow "manage all files"
-   - **Grant Contacts / SMS / Call / Camera** (needed for calls, SMS, contacts, torch)
-   - **Allow Display Over Other Apps** (required for the floating Vision orb + background blur)
-   - **Allow Modify System Settings** (needed for brightness)
-   - **Disable Battery Optimization** → Allow (keeps the 24h mic session alive)
-5. **Section 3 — Mobile PIN:** enter your lock-screen numeric PIN (4–10 digits) and tap **Save PIN (encrypted on this phone)**. It is encrypted with Android Keystore and stored only on this phone.
-6. **Section 4:** optional **Test my voice** (3 seconds) to see your match score vs. the threshold.
-7. **Section 5 — Optional cloud brain:** paste the Colab **Discovery JSON URL** and/or a free fallback Gemini key (see below).
-8. Tap **Start 24h Session**. A persistent notification appears: *Vision is sleeping — say "Vision"*.
+4. Tap **Grant All Permissions (guided setup)** in **section 2** once — it walks through Microphone/Notifications, Contacts/SMS/Call/Camera/Bluetooth Audio, Accessibility Service, Display Over Other Apps, All Files Access, Modify System Settings, and Battery Optimization sequentially.
+5. **Section 3 — Female natural voice (HI + EN):** tap **Test Hindi + English female voice**, pick specific voices if you like, or open **Google TTS Voice Settings** to download HD voice packs.
+6. **Section 4 — Mobile PIN:** enter your lock-screen numeric PIN (4–10 digits) and tap **Save PIN (encrypted on this phone)**.
+7. **Section 5:** optional **Test my voice** (3 seconds) to check your match score vs. the threshold.
+8. **Section 6 — Cloud brain:** paste the Colab **Discovery JSON URL** and/or a free fallback Gemini/Groq key.
+9. **Section 7 (optional):** tap **Finish Setup & Hide App Icon** to remove the icon from your home screen / app drawer (it stays in **Settings → Apps → Vision** for uninstall). Vision auto-starts as soon as enrollment and Microphone permission are complete.
 
 ## How to use
 
@@ -73,7 +69,7 @@ While sleeping, anything other than the wake word (or the wake word spoken by so
 
 | Area | Examples |
 |---|---|
-| Session | `stop vision`, `sleep`, `so jao`, `go to sleep` |
+| Control | `stop vision`, `open vision settings`, `sleep`, `so jao`, `stop`, `chup` |
 | Apps | `open youtube`, `launch whatsapp`, `kholo instagram`, `open settings`, `open camera` |
 | Screen control | `tap Search`, `click Login`, `type hello world`, `likho hello`, `clear text`, `scroll down/up/left/right`, `read screen`, `what is on screen`, `back`, `home`, `recents`, `open notifications`, `open quick settings` |
 | Web / maps | `open google.com` / `open google dot com`, `open website example.com`, `search for cricket score`, `google news`, `navigate to Delhi airport` |
@@ -146,7 +142,7 @@ A ready Colab notebook **`Vision_GPT_OSS_20B_Server.ipynb`** (in the user's Goog
 
 **Audio pipeline:** `AudioRecord 16 kHz mono → ring buffer (8 s) → 2:1 downsample to 8 kHz → Vosk (8 kHz Indian-English model)`. The ring buffer feeds the MFCC voiceprint only after Vosk produces a partial/final transcript. While TTS speaks, the mic stays open just for verified barge-in (the enrolled voiceprint pauses TTS and cancels the in-flight brain stream); after speech/reset the recognizer is cleared so Vision never triggers on its own voice. A settled partial (no final from Vosk) is promoted to a full sentence after ~1.8 s (normal) or ~0.9 s (barge-in).
 
-**24h cap:** `SESSION_MAX_MS = 24h`, tracked monotonically (`SystemClock.elapsedRealtime`) and stopped automatically. Stop also happens on `"stop vision"`, the notification **Stop Vision** action, or the in-app Stop button.
+**Continuous service + 24h task cap:** `VisionService` runs continuously with periodic WakeLock renewal until stopped via `"stop vision"`, the notification **Stop** action, or the **Vision Quick Settings tile**. Delayed/waiting tasks in `TaskScheduler` have a built-in `MAX_DELAY_MS = 24h` limit (no user setting).
 
 ## Build
 

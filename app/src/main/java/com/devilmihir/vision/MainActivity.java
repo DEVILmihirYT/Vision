@@ -2,6 +2,7 @@ package com.devilmihir.vision;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -40,18 +41,25 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Vision dashboard: voice enrollment, permissions checklist, 24h session
- * controls, speaker test and optional free cloud-brain settings.
+ * Vision setup & settings screen:
+ * - No "24h session" option and no manual Start/Stop buttons (Vision auto-starts
+ *   once voice is enrolled and Microphone is allowed, and runs continuously until
+ *   stopped via "stop vision", notification Stop, or the Quick Settings tile).
+ * - Guided one-shot permission setup walks through every permission up front so
+ *   Vision and Colab auto-reconnect work silently afterward without popups.
+ * - Female natural Hindi + English voice preview & picker.
+ * - Option to hide the launcher icon after setup (stays removable in Settings -> Apps).
  */
 public class MainActivity extends Activity {
+    public static final String EXTRA_OPEN_SETTINGS = "com.devilmihir.vision.OPEN_SETTINGS";
+
     private static final int REQ_CORE = 100;
     private static final int REQ_EXTRA = 101;
     private static final int REQ_FILES_LEGACY = 102;
 
-    // Dark violet cosmic palette (logo itself stays untouched).
+    // Dark violet cosmic palette (Vision Portal logo stays untouched).
     private static final int COL_NAVY = 0xFFF3EEFF;
     private static final int COL_VIOLET = 0xFF7C3AED;
-    private static final int COL_RED = 0xFFDC2626;
     private static final int COL_BLUE = 0xFF9333EA;
     private static final int COL_TEXT = 0xFFE4DCFF;
     private static final int COL_MUTED = 0xFFA99BD6;
@@ -65,14 +73,17 @@ public class MainActivity extends Activity {
     private static final int COL_BG_BOTTOM = 0xFF150A3A;
 
     private Prefs prefs;
+    private SpeechOutput previewSpeech;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     private TextView statusView;
     private TextView enrollInfoView;
+    private TextView voiceInfoView;
     private TextView testResultView;
     private TextView brainStatusView;
     private TextView pinStatusView;
+    private TextView iconStatusView;
     private EditText nameInput;
     private EditText keyInput;
     private EditText urlInput;
@@ -83,12 +94,19 @@ public class MainActivity extends Activity {
     private LinearLayout enrollFields;
     private Button enrollBtn;
     private Button reenrollBtn;
-    private Button startBtn;
-    private Button stopBtn;
+    private Button resumeBtn;
+    private Button wizardBtn;
+    private Button iconToggleBtn;
     private Button testBtn;
+    private Button rateSlowBtn;
+    private Button rateNormBtn;
+    private Button rateFastBtn;
 
     private boolean reenrollMode = false;
     private boolean busy = false;
+    private boolean guidedWizard = false;
+    private boolean waitingForSpecialPerm = false;
+    private int wizardStep = 0;
 
     private final Runnable refresher = new Runnable() {
         @Override
@@ -111,12 +129,27 @@ public class MainActivity extends Activity {
             getWindow().getDecorView().setSystemUiVisibility(0);
         } catch (Throwable ignored) {}
         prefs = new Prefs(this);
+        previewSpeech = new SpeechOutput(this);
+
+        // Fresh manual open (not via notification Settings) clears a previous manual stop.
+        Intent launch = getIntent();
+        boolean fromSettings = launch != null && launch.getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+        if (!fromSettings && prefs.isEnrolled() && hasMicPermission() && prefs.isUserStopped()) {
+            prefs.setUserStopped(false);
+        }
+
         buildUi();
         loadBrainSettings();
+        updateRateButtons();
+    }
 
-        if (!prefs.isEnrolled() && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            main.postDelayed(this::requestCorePermissions, 500L);
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        boolean fromSettings = intent != null && intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+        if (!fromSettings && prefs.isEnrolled() && hasMicPermission() && prefs.isUserStopped()) {
+            prefs.setUserStopped(false);
         }
     }
 
@@ -125,6 +158,12 @@ public class MainActivity extends Activity {
         super.onResume();
         main.removeCallbacks(refresher);
         main.post(refresher);
+        if (guidedWizard && waitingForSpecialPerm) {
+            waitingForSpecialPerm = false;
+            main.postDelayed(this::advanceWizard, 350L);
+        } else {
+            maybeAutoStart();
+        }
     }
 
     @Override
@@ -136,6 +175,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         main.removeCallbacks(refresher);
+        if (previewSpeech != null) {
+            try { previewSpeech.shutdown(); } catch (Throwable ignored) {}
+            previewSpeech = null;
+        }
         io.shutdownNow();
         super.onDestroy();
     }
@@ -163,7 +206,7 @@ public class MainActivity extends Activity {
         scroll.addView(root, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // ---- Hero header (keeps the original Vision Portal logo) ----
+        // ---- Hero header (keeps the Vision Portal logo unchanged) ----
         LinearLayout hero = new LinearLayout(this);
         hero.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable heroBg = new GradientDrawable(
@@ -201,57 +244,55 @@ public class MainActivity extends Activity {
         title.setLetterSpacing(0.16f);
         titleCol.addView(title);
         TextView kicker = new TextView(this);
-        kicker.setText("VOICE ASSISTANT  •  HINGLISH + ENGLISH");
-        kicker.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        kicker.setText("SETUP ONCE • FEMALE HI / EN • AUTO-START");
+        kicker.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
         kicker.setTextColor(COL_CYAN);
-        kicker.setLetterSpacing(0.10f);
+        kicker.setLetterSpacing(0.09f);
         kicker.setPadding(0, dp(2), 0, 0);
         titleCol.addView(kicker);
         headerRow.addView(titleCol);
         hero.addView(headerRow);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Answers only to its enrolled speaker. Say \"Vision\" to wake — ask anything, "
-                + "or give a phone command. Pure actions stay silent; questions show the orb and blur.");
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f);
+        subtitle.setText("Say only \"Vision\" to wake (\"Hey Vision\" is ignored). Only your enrolled voice "
+                + "is accepted. Pure actions stay silent; questions show the glowing orb and reply in a natural "
+                + "female Hindi/English voice. Interrupt Vision any time by speaking.");
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.6f);
         subtitle.setTextColor(COL_MUTED);
         subtitle.setLineSpacing(0f, 1.16f);
         subtitle.setPadding(0, dp(12), 0, 0);
         hero.addView(subtitle);
         root.addView(hero);
 
-        // ---- Session card ----
-        LinearLayout sessionCard = makeCard();
-        sessionCard.addView(sectionTitle("24-hour session"));
-        sessionCard.addView(body("Wake word: \"Vision\" — no \"Hey\" needed. After waking, speak a command. "
-                + "Only your enrolled voice can control Vision. With no enrolled-user voice for 10 seconds, "
-                + "Vision sleeps and needs \"Vision\" again. Say \"stop vision\" or tap Stop to end the session. "
-                + "Delayed tasks work for up to 24 hours while the session is alive (no extra setting). "
-                + "The floating Vision orb appears for conversations (dimmed screen or corner mode inside "
-                + "apps/games) and animates while listening/thinking/speaking. Actions stay silent — "
-                + "interrupt Vision any time by just speaking while it talks."));
+        // ---- Live Status card (no Start/Stop buttons, no 24h session option) ----
+        LinearLayout statusCard = makeCard();
+        statusCard.addView(sectionTitle("Live status"));
+        statusCard.addView(body("Vision starts automatically once your voice is enrolled and Microphone "
+                + "permission is granted, and stays ready until you say \"stop vision\", tap Stop in the "
+                + "notification, or toggle the Vision Quick Settings tile. Waiting/delayed tasks work "
+                + "automatically in the background (up to 24h max built in)."));
         statusView = new TextView(this);
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f);
         statusView.setTextColor(COL_TEXT);
-        statusView.setLineSpacing(0f, 1.18f);
-        statusView.setPadding(0, dp(8), 0, dp(8));
-        sessionCard.addView(statusView);
+        statusView.setLineSpacing(0f, 1.20f);
+        statusView.setPadding(0, dp(9), 0, dp(4));
+        statusCard.addView(statusView);
 
-        LinearLayout sessionRow = new LinearLayout(this);
-        sessionRow.setOrientation(LinearLayout.HORIZONTAL);
-        startBtn = makeButton("Start 24h Session", COL_VIOLET, 0xFFFFFFFF);
-        startBtn.setOnClickListener(v -> startSession());
-        stopBtn = makeButton("Stop", COL_RED, 0xFFFFFFFF);
-        stopBtn.setOnClickListener(v -> stopSession());
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp1.setMargins(0, 0, dp(6), 0);
-        sessionRow.addView(startBtn, lp1);
-        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.55f);
-        sessionRow.addView(stopBtn, lp2);
-        sessionCard.addView(sessionRow);
-        root.addView(sessionCard);
+        // Shown only when the user manually stopped Vision and opened Settings.
+        resumeBtn = makeButton("Resume Vision now", COL_VIOLET, 0xFFFFFFFF);
+        resumeBtn.setOnClickListener(v -> {
+            prefs.setUserStopped(false);
+            maybeAutoStart();
+            refreshStatus();
+        });
+        resumeBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams resLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        resLp.setMargins(0, dp(8), 0, 0);
+        statusCard.addView(resumeBtn, resLp);
+        root.addView(statusCard);
 
-        // ---- Enrollment card ----
+        // ---- 1. Enrollment card ----
         LinearLayout enrollCard = makeCard();
         enrollCard.addView(sectionTitle("1. Voice enrollment — say \"Hello\" ×3"));
         enrollInfoView = body("");
@@ -264,66 +305,104 @@ public class MainActivity extends Activity {
         enrollFields.addView(nameInput, editLp());
         enrollBtn = makeButton("Record enrollment — say \"Hello\" ×3", COL_BLUE, 0xFFFFFFFF);
         enrollBtn.setOnClickListener(v -> startEnrollment());
-        enrollFields.addView(enrollBtn);
+        LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        eLp.setMargins(0, dp(10), 0, 0);
+        enrollFields.addView(enrollBtn, eLp);
         enrollCard.addView(enrollFields);
 
         reenrollBtn = makeButton("Re-enroll voice (replace saved voiceprint)", COL_LIGHT_BTN, COL_NAVY);
         reenrollBtn.setOnClickListener(v -> {
             if (busy) return;
-            if (prefs.isRunning()) {
-                toast("Stop the 24h session before re-enrolling.");
-                return;
-            }
             reenrollMode = true;
             nameInput.setText(prefs.getName());
             refreshStatus();
         });
-        enrollCard.addView(reenrollBtn);
+        LinearLayout.LayoutParams reLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        reLp.setMargins(0, dp(8), 0, 0);
+        enrollCard.addView(reenrollBtn, reLp);
         root.addView(enrollCard);
 
-        // ---- Permissions card ----
+        // ---- 2. Guided Permissions card ----
         LinearLayout permCard = makeCard();
-        permCard.addView(sectionTitle("2. Permissions & access"));
-        permCard.addView(body("Tap each button and allow access. Accessibility lets Vision tap, type, "
-                + "read the screen and open apps from the background. All-files access lets Vision "
-                + "read, write, edit and delete files. Battery optimization off keeps the 24h "
-                + "microphone service alive."));
+        permCard.addView(sectionTitle("2. Permissions & access (one-time setup)"));
+        permCard.addView(body("Grant everything once right here — mic, speaker/audio routing, Bluetooth, "
+                + "contacts, SMS, call, camera, Accessibility, orb overlay, all files, brightness and battery. "
+                + "After setup, Vision and Colab auto-reconnect silently with no permission popups."));
+        wizardBtn = makeButton("Grant All Permissions (guided setup)", COL_VIOLET, 0xFFFFFFFF);
+        wizardBtn.setOnClickListener(v -> startPermissionWizard());
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wLp.setMargins(0, dp(10), 0, dp(4));
+        permCard.addView(wizardBtn, wLp);
+
         addButton(permCard, "Grant Microphone + Notifications", v -> requestCorePermissions());
-        addButton(permCard, "Enable Accessibility Service", v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                toast("Find \"Vision phone control\" and turn it on.");
-            } catch (Throwable t) {
-                toast("Couldn't open Accessibility settings.");
-            }
-        });
+        addButton(permCard, "Grant Contacts / SMS / Call / Camera / Bluetooth Audio", v -> requestExtraPermissions());
+        addButton(permCard, "Enable Accessibility Service", v -> openAccessibilitySettings());
+        addButton(permCard, "Allow Display Over Other Apps (Vision orb)", v -> openOverlaySettings());
         addButton(permCard, "Grant All Files Access", v -> requestAllFiles());
-        addButton(permCard, "Grant Contacts / SMS / Call / Camera", v -> requestExtraPermissions());
-        addButton(permCard, "Allow Display Over Other Apps (Vision orb)", v -> {
-            if (OrbOverlay.canDraw(this)) {
-                toast("Overlay permission is already granted.");
-            } else {
-                try {
-                    startActivity(OrbOverlay.settingsIntent(this));
-                    toast("Allow display over other apps so the Vision orb can appear.");
-                } catch (Throwable t) {
-                    toast("Couldn't open the overlay permission settings.");
-                }
-            }
-        });
         addButton(permCard, "Allow Modify System Settings (brightness)", v -> requestWriteSettings());
         addButton(permCard, "Disable Battery Optimization", v -> requestIgnoreBattery());
         root.addView(permCard);
 
-        // ---- Mobile PIN / one-time secrets card ----
+        // ---- 3. Female Natural Voice card ----
+        LinearLayout voiceCard = makeCard();
+        voiceCard.addView(sectionTitle("3. Female natural voice (Hindi + English)"));
+        voiceCard.addView(body("Vision automatically picks the highest-quality female Hindi (hi-IN) and "
+                + "Indian-English (en-IN) voices from Google Speech Recognition & Synthesis, with natural "
+                + "pitch and clean speech formatting. Download HD voices in Google TTS settings for the "
+                + "most realistic sound."));
+        voiceInfoView = body("Loading voice info...");
+        voiceInfoView.setPadding(0, dp(8), 0, dp(6));
+        voiceInfoView.setTextColor(COL_CYAN);
+        voiceCard.addView(voiceInfoView);
+
+        Button testVoiceBtn = makeButton("Test Hindi + English female voice", COL_BLUE, 0xFFFFFFFF);
+        testVoiceBtn.setOnClickListener(v -> {
+            if (previewSpeech == null || !previewSpeech.isReady()) {
+                toast("Voice engine is still loading, try again in a second.");
+                return;
+            }
+            previewSpeech.speakSampleBilingual();
+        });
+        voiceCard.addView(testVoiceBtn);
+        addButton(voiceCard, "Choose Hindi voice (auto = best female)", v -> showVoicePicker("hi"));
+        addButton(voiceCard, "Choose English voice (auto = best female)", v -> showVoicePicker("en"));
+
+        LinearLayout rateRow = new LinearLayout(this);
+        rateRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rrLp.setMargins(0, dp(8), 0, 0);
+        rateSlowBtn = makeButton("0.93× Calm", COL_LIGHT_BTN, COL_NAVY);
+        rateNormBtn = makeButton("1.00× Natural", COL_LIGHT_BTN, COL_NAVY);
+        rateFastBtn = makeButton("1.08× Quick", COL_LIGHT_BTN, COL_NAVY);
+        rateSlowBtn.setOnClickListener(v -> setSpeechRate(0.93f));
+        rateNormBtn.setOnClickListener(v -> setSpeechRate(1.00f));
+        rateFastBtn.setOnClickListener(v -> setSpeechRate(1.08f));
+        LinearLayout.LayoutParams rl1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rl1.setMargins(0, 0, dp(4), 0);
+        LinearLayout.LayoutParams rl2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rl2.setMargins(dp(2), 0, dp(2), 0);
+        LinearLayout.LayoutParams rl3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rl3.setMargins(dp(4), 0, 0, 0);
+        rateRow.addView(rateSlowBtn, rl1);
+        rateRow.addView(rateNormBtn, rl2);
+        rateRow.addView(rateFastBtn, rl3);
+        voiceCard.addView(rateRow, rrLp);
+
+        addButton(voiceCard, "Open Google TTS Voice Settings (HD packs)", v -> openTtsSettings());
+        root.addView(voiceCard);
+
+        // ---- 4. Mobile PIN / one-time secrets card ----
         LinearLayout pinCard = makeCard();
-        pinCard.addView(sectionTitle("3. Mobile PIN & one-time secrets"));
+        pinCard.addView(sectionTitle("4. Mobile PIN & one-time secrets"));
         pinCard.addView(body("Say \"unlock phone\" (or \"pin dalo\") and Vision enters your saved phone PIN "
                 + "on the lock screen. The PIN is encrypted with Android Keystore and stored only on this "
                 + "phone; Vision never speaks it, logs it or sends it to the AI. For a bank OTP or password, "
                 + "tap the field first, then say \"type otp 123456\" or \"type password ...\" — Vision types "
-                + "it once and does not save, repeat or send it to any brain. Vision still refuses payments, "
-                + "transfers and card actions."));
+                + "it once and forgets it immediately. Payments, transfers and card actions stay blocked."));
         pinInput = makeEditText("Phone PIN (4–10 digits)", InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         pinInput.setFilters(new android.text.InputFilter[]{
@@ -331,20 +410,21 @@ public class MainActivity extends Activity {
         pinCard.addView(pinInput, editLp());
         Button savePin = makeButton("Save PIN (encrypted on this phone)", COL_LIGHT_BTN, COL_NAVY);
         savePin.setOnClickListener(v -> savePin());
-        pinCard.addView(savePin);
-        Button removePin = makeButton("Remove saved PIN", COL_LIGHT_BTN, COL_NAVY);
-        removePin.setOnClickListener(v -> removePin());
-        pinCard.addView(removePin);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spLp.setMargins(0, dp(8), 0, 0);
+        pinCard.addView(savePin, spLp);
+        addButton(pinCard, "Remove saved PIN", v -> removePin());
         pinStatusView = body("");
         pinStatusView.setPadding(0, dp(8), 0, 0);
         pinCard.addView(pinStatusView);
         root.addView(pinCard);
 
-        // ---- Speaker test card ----
+        // ---- 5. Speaker test card ----
         LinearLayout testCard = makeCard();
-        testCard.addView(sectionTitle("4. Speaker check"));
+        testCard.addView(sectionTitle("5. Speaker verification check"));
         testCard.addView(body("Record 3 seconds of any sentence to check how closely it matches your "
-                + "saved voiceprint. This is a lightweight on-device check, not bank-grade biometrics."));
+                + "saved voiceprint. Lightweight on-device check, not bank-grade biometrics."));
         testBtn = makeButton("Test my voice (3 seconds)", COL_LIGHT_BTN, COL_NAVY);
         testBtn.setOnClickListener(v -> startVoiceTest());
         LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
@@ -356,58 +436,64 @@ public class MainActivity extends Activity {
         testCard.addView(testResultView);
         root.addView(testCard);
 
-        // ---- Brain card ----
+        // ---- 6. Cloud brain card ----
         LinearLayout brainCard = makeCard();
-        brainCard.addView(sectionTitle("5. Optional cloud brain (Colab GPT-OSS 20B + fallback)"));
-        brainCard.addView(body("Offline rules handle common commands. For open-ended requests, paste the "
-                + "\"Discovery JSON URL\" printed by the Vision GPT-OSS 20B Colab notebook: Vision fetches "
-                + "the tunnel endpoint + key from it, auto-refreshes when the notebook restarts, and falls "
-                + "back to the direct endpoint below if Colab is offline. Paste a free Google Gemini API "
-                + "key + default URL as fallback (recommended). Keys stay only on this phone and are never "
-                + "built into the APK. The app does not depend on Colab."));
+        brainCard.addView(sectionTitle("6. Cloud brain (Colab GPT-OSS 20B + fallback)"));
+        brainCard.addView(body("Paste the \"Discovery JSON URL\" from your Colab notebook. Vision refreshes "
+                + "it silently in the background every 3 minutes with no permission popups, and reconnects "
+                + "automatically whenever the tunnel restarts. Add a free Gemini / Groq API key below as "
+                + "fallback so answers stay instant even if a free Colab VM is stopped or reclaimed by Google "
+                + "(a reclaimed free VM still needs Run all in Colab). Keys stay only on this phone."));
 
         llmCheck = new CheckBox(this);
-        llmCheck.setText("Enable cloud brain for open-ended commands");
+        llmCheck.setText("Enable cloud brain for questions & multi-step tasks");
         llmCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         llmCheck.setTextColor(COL_TEXT);
         llmCheck.setButtonTintList(ColorStateList.valueOf(0xFFA855F7));
         llmCheck.setPadding(0, dp(6), 0, 0);
         brainCard.addView(llmCheck);
 
-        discoveryInput = makeEditText("Colab discovery JSON URL (optional, e.g. https://jsonstorage.com/...)",
+        discoveryInput = makeEditText("Colab discovery JSON URL (https://jsonstorage.com/...)",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         brainCard.addView(discoveryInput, editLp());
-
-        keyInput = makeEditText("Fallback / direct API key (stored only on this phone)",
+        keyInput = makeEditText("Fallback / direct API key (free Gemini / Groq, phone only)",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         brainCard.addView(keyInput, editLp());
-        urlInput = makeEditText("Direct endpoint URL (default: Gemini OpenAI-compatible)", InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_VARIATION_URI);
+        urlInput = makeEditText("Direct endpoint URL (default: Gemini OpenAI-compatible)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         brainCard.addView(urlInput, editLp());
-        modelInput = makeEditText("Direct model (default: " + Prefs.DEFAULT_LLM_MODEL + ")", InputType.TYPE_CLASS_TEXT);
+        modelInput = makeEditText("Direct model (default: " + Prefs.DEFAULT_LLM_MODEL + ")",
+                InputType.TYPE_CLASS_TEXT);
         brainCard.addView(modelInput, editLp());
-        Button saveBrain = makeButton("Save brain settings", COL_LIGHT_BTN, COL_NAVY);
-        saveBrain.setOnClickListener(v -> saveBrainSettings());
-        brainCard.addView(saveBrain);
-        Button refreshDiscovery = makeButton("Refresh Colab discovery now", COL_LIGHT_BTN, COL_NAVY);
-        refreshDiscovery.setOnClickListener(v -> refreshDiscoveryNow());
-        brainCard.addView(refreshDiscovery);
+        addButton(brainCard, "Save brain settings", v -> saveBrainSettings());
+        addButton(brainCard, "Check Colab connection now", v -> refreshDiscoveryNow());
         brainStatusView = body("");
         brainStatusView.setPadding(0, dp(8), 0, 0);
         brainCard.addView(brainStatusView);
         root.addView(brainCard);
 
+        // ---- 7. Icon-free / Finish setup card ----
+        LinearLayout iconCard = makeCard();
+        iconCard.addView(sectionTitle("7. Finish setup & app icon"));
+        iconStatusView = body("");
+        iconCard.addView(iconStatusView);
+        iconToggleBtn = makeButton("Finish Setup & Hide App Icon", COL_VIOLET, 0xFFFFFFFF);
+        iconToggleBtn.setOnClickListener(v -> toggleLauncherIcon());
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        icLp.setMargins(0, dp(10), 0, 0);
+        iconCard.addView(iconToggleBtn, icLp);
+        root.addView(iconCard);
+
         // ---- Footer ----
         TextView footer = new TextView(this);
-        footer.setText("Notes: Offline speech recognition uses the bundled Vosk Indian-English "
-                + "model. Vision refuses banking payments/transfers and card details. It can enter "
-                + "your saved phone PIN on the lock screen and type a one-time OTP/password into the "
-                + "focused field on request, but never saves, speaks, logs or sends those secrets to "
-                + "the AI. Power off/restart, uninstall and some Wi-Fi/Bluetooth toggles depend on "
-                + "the phone's Accessibility UI. No root/Shizuku: silent uninstall and true reboot "
-                + "are not possible. OEM battery savers can still stop long microphone sessions, "
-                + "so disable battery optimization for Vision.");
-        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        footer.setText("Notes: Offline speech uses the bundled Vosk Indian-English model. Android requires "
+                + "an APK for background mic, Accessibility, orb overlay and appearing in Settings → Apps "
+                + "(for uninstall); hiding the icon removes it only from your home screen / app drawer. "
+                + "Add the Vision Quick Settings tile from the notification shade for one-tap control. "
+                + "Banking payments/transfers and card details remain refused. No root/Shizuku: silent "
+                + "uninstall and true reboot are not possible.");
+        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f);
         footer.setTextColor(COL_MUTED);
         footer.setLineSpacing(0f, 1.15f);
         footer.setPadding(dp(4), dp(2), dp(4), 0);
@@ -438,7 +524,7 @@ public class MainActivity extends Activity {
     private TextView sectionTitle(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.2f);
         tv.setTextColor(COL_NAVY);
         tv.setTypeface(null, android.graphics.Typeface.BOLD);
         tv.setPadding(0, 0, 0, dp(7));
@@ -448,7 +534,7 @@ public class MainActivity extends Activity {
     private TextView body(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.2f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.0f);
         tv.setTextColor(COL_TEXT);
         tv.setLineSpacing(0f, 1.18f);
         return tv;
@@ -482,7 +568,7 @@ public class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.6f);
         b.setTextColor(textColor);
         b.setTypeface(null, android.graphics.Typeface.BOLD);
         b.setBackgroundTintList(ColorStateList.valueOf(bgColor));
@@ -507,29 +593,82 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------------
-    // Status refresh
+    // Status & auto-start
     // ---------------------------------------------------------------------
+
+    private boolean hasMicPermission() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasNotifPermission() {
+        return Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean hasAllExtraPerms() {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return false;
+        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) return false;
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) return false;
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return false;
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isBatteryIgnored() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void maybeAutoStart() {
+        if (busy || reenrollMode) return;
+        if (!prefs.isEnrolled() || !hasMicPermission()) return;
+        if (prefs.isUserStopped() || prefs.isRunning()) return;
+        try {
+            Intent svc = new Intent(this, VisionService.class).setAction(VisionService.ACTION_START);
+            startForegroundService(svc);
+            prefs.setSetupDone(true);
+            main.postDelayed(this::refreshStatus, 900L);
+        } catch (Throwable t) {
+            toast("Couldn't start Vision: " + t.getMessage());
+        }
+    }
 
     private void refreshStatus() {
         boolean enrolled = prefs.isEnrolled();
-        boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-        boolean notif = Build.VERSION.SDK_INT < 33
-                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+        boolean mic = hasMicPermission();
+        boolean notif = hasNotifPermission();
         boolean acc = VisionAccessibilityService.isEnabled(this);
         boolean overlay = OrbOverlay.canDraw(this);
         boolean files = PhoneActions.hasFileAccess(this);
         boolean writeSet = Settings.System.canWrite(this);
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        boolean battery = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        boolean battery = isBatteryIgnored();
         int extras = 0;
-        String[] extraPerms = new String[]{
-                Manifest.permission.READ_CONTACTS, Manifest.permission.SEND_SMS,
-                Manifest.permission.CALL_PHONE, Manifest.permission.CAMERA};
-        for (String p : extraPerms) {
-            if (checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED) extras++;
+        int extraTotal = Build.VERSION.SDK_INT >= 31 ? 5 : 4;
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) extras++;
+        if (checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) extras++;
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) extras++;
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) extras++;
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            extras++;
         }
 
         StringBuilder sb = new StringBuilder();
+        if (prefs.isRunning()) {
+            sb.append("Vision: ACTIVE — ")
+                    .append(prefs.isSleeping() ? "SLEEPING (say \"Vision\")" : "AWAKE (listening)")
+                    .append('\n');
+        } else if (!enrolled || !mic) {
+            sb.append("Vision: WAITING FOR SETUP (enroll voice + allow Microphone)\n");
+        } else if (prefs.isUserStopped()) {
+            sb.append("Vision: OFF (stopped manually)\n");
+        } else {
+            sb.append("Vision: STARTING...\n");
+        }
+
         if (enrolled) {
             sb.append("Voice profile: ENROLLED as ").append(prefs.getName())
                     .append(" (threshold ").append(String.format(Locale.US, "%.2f", prefs.getThreshold()))
@@ -537,70 +676,138 @@ public class MainActivity extends Activity {
         } else {
             sb.append("Voice profile: NOT ENROLLED\n");
         }
-        sb.append("Mic: ").append(mic ? "OK" : "MISSING")
+        sb.append("Mic + Speaker audio: ").append(mic ? "OK" : "MISSING")
                 .append(" • Notifications: ").append(notif ? "OK" : "MISSING").append('\n');
         sb.append("Accessibility: ").append(acc ? "ON" : "OFF")
-                .append(" • Overlay (orb): ").append(overlay ? "ON" : "OFF")
+                .append(" • Orb overlay: ").append(overlay ? "ON" : "OFF")
                 .append(" • All files: ").append(files ? "ON" : "OFF").append('\n');
         sb.append("Modify settings: ").append(writeSet ? "ON" : "OFF")
                 .append(" • Battery opt off: ").append(battery ? "YES" : "NO").append('\n');
-        sb.append("Contacts / SMS / Call / Camera: ").append(extras).append("/4 granted\n");
+        sb.append("Contacts / SMS / Call / Camera").append(Build.VERSION.SDK_INT >= 31 ? " / BT" : "")
+                .append(": ").append(extras).append('/').append(extraTotal).append(" granted\n");
 
-        if (prefs.isRunning()) {
-            boolean sleeping = prefs.isSleeping();
-            long started = prefs.getSessionStart();
-            long elapsed = started > 0 ? Math.max(0L, System.currentTimeMillis() - started) : 0L;
-            long left = Math.max(0L, VisionService.SESSION_MAX_MS - elapsed);
-            long mins = left / 60000L;
-            sb.append("Session: RUNNING — ")
-                    .append(sleeping ? "SLEEPING (say \"Vision\")" : "AWAKE (listening)").append('\n');
-            sb.append("Time left: ").append(String.format(Locale.US, "%dh %02dm", mins / 60, mins % 60))
-                    .append(" of 24h\n");
-            float score = prefs.getLastScore();
-            if (score >= 0f) {
-                sb.append("Last voice match: ").append(String.format(Locale.US, "%.2f", score))
-                        .append(" (need ").append(String.format(Locale.US, "%.2f", prefs.getThreshold())).append(")");
-                long heard = prefs.getLastHeard();
-                if (heard > 0) {
-                    long ago = Math.max(0L, (System.currentTimeMillis() - heard) / 1000L);
-                    sb.append(" • last accepted ").append(ago).append("s ago");
-                }
-                sb.append('\n');
-            }
-            if (!prefs.isModelReady()) sb.append("Loading offline voice model...\n");
-            String err = prefs.getLastError();
-            if (!err.isEmpty()) sb.append("Last error: ").append(err).append('\n');
-        } else {
-            sb.append("Session: STOPPED\n");
-            String err = prefs.getLastError();
-            if (!err.isEmpty()) sb.append("Last note: ").append(err).append('\n');
+        if (prefs.isLlmEnabled() && !prefs.getDiscoveryUrl().isEmpty()) {
+            String cs = prefs.getColabState();
+            sb.append("Colab brain: ").append(cs.isEmpty() ? "checking..." : cs.toUpperCase(Locale.ROOT)).append('\n');
         }
-        statusView.setText(sb.toString());
+        String sched = TaskScheduler.describeForUi(this);
+        if (!sched.isEmpty()) sb.append("Tasks: ").append(sched).append('\n');
+
+        float score = prefs.getLastScore();
+        if (score >= 0f) {
+            sb.append("Last voice match: ").append(String.format(Locale.US, "%.2f", score))
+                    .append(" (need ").append(String.format(Locale.US, "%.2f", prefs.getThreshold())).append(")");
+            long heard = prefs.getLastHeard();
+            if (heard > 0) {
+                long ago = Math.max(0L, (System.currentTimeMillis() - heard) / 1000L);
+                sb.append(" • ").append(ago).append("s ago");
+            }
+            sb.append('\n');
+        }
+        if (prefs.isRunning() && !prefs.isModelReady()) sb.append("Loading offline voice model...\n");
+        String err = prefs.getLastError();
+        if (!err.isEmpty()) sb.append("Last note: ").append(err).append('\n');
+        statusView.setText(sb.toString().trim());
+
+        resumeBtn.setVisibility(enrolled && mic && !prefs.isRunning() && prefs.isUserStopped()
+                ? View.VISIBLE : View.GONE);
+
+        if (voiceInfoView != null && previewSpeech != null) {
+            voiceInfoView.setText(previewSpeech.getVoiceInfo());
+        }
 
         if (!busy) {
             if (enrolled && !reenrollMode) {
                 enrollInfoView.setText("Enrolled as " + prefs.getName()
-                        + ". Voiceprint is saved only on this phone. To change it, tap Re-enroll below.");
+                        + ". Voiceprint stays only on this phone. Tap Re-enroll below to replace it.");
                 enrollFields.setVisibility(View.GONE);
                 reenrollBtn.setVisibility(View.VISIBLE);
             } else {
-                enrollInfoView.setText("Enter your name and tap Record. You will say only \"Hello\" three times "
-                        + "(4 seconds per sample). Samples are checked with the offline recognizer and turned "
-                        + "into your voiceprint. No long phrase is required.");
+                enrollInfoView.setText("Enter your name and tap Record. Say only \"Hello\" three times "
+                        + "(4 seconds per sample). Vision starts automatically right after enrollment.");
                 enrollFields.setVisibility(View.VISIBLE);
                 reenrollBtn.setVisibility(View.GONE);
             }
         }
-        enrollBtn.setEnabled(!busy && !prefs.isRunning());
-        reenrollBtn.setEnabled(!busy && !prefs.isRunning());
-        startBtn.setEnabled(!busy && !prefs.isRunning());
-        stopBtn.setEnabled(prefs.isRunning());
+        enrollBtn.setEnabled(!busy);
+        reenrollBtn.setEnabled(!busy);
         testBtn.setEnabled(!busy && enrolled);
+
+        boolean hidden = LauncherHelper.isIconHidden(this);
+        if (hidden) {
+            iconStatusView.setText("App icon is HIDDEN from the home screen / app drawer. Vision stays "
+                    + "installed in Settings → Apps (for uninstall). Reopen settings anytime from the "
+                    + "notification Settings button, the Quick Settings tile, or by saying \"open vision settings\".");
+            iconToggleBtn.setText("Show App Icon on Home Screen");
+            iconToggleBtn.setBackgroundTintList(ColorStateList.valueOf(COL_LIGHT_BTN));
+            iconToggleBtn.setTextColor(COL_NAVY);
+        } else {
+            iconStatusView.setText("Once enrollment and permissions are done, hide Vision's launcher icon "
+                    + "so it works cleanly in the background with no app icon clutter. You can still manage "
+                    + "it from the notification, Quick Settings tile, or uninstall in Settings → Apps.");
+            iconToggleBtn.setText("Finish Setup & Hide App Icon");
+            iconToggleBtn.setBackgroundTintList(ColorStateList.valueOf(COL_VIOLET));
+            iconToggleBtn.setTextColor(0xFFFFFFFF);
+        }
     }
 
     // ---------------------------------------------------------------------
-    // Permissions
+    // Guided one-shot permission wizard
     // ---------------------------------------------------------------------
+
+    private void startPermissionWizard() {
+        guidedWizard = true;
+        waitingForSpecialPerm = false;
+        wizardStep = 0;
+        advanceWizard();
+    }
+
+    private void advanceWizard() {
+        if (!guidedWizard) return;
+        while (wizardStep < 7) {
+            int step = wizardStep++;
+            if (step == 0 && (!hasMicPermission() || !hasNotifPermission())) {
+                toast("Step 1/7: Allow Microphone & Notifications.");
+                requestCorePermissions();
+                return;
+            }
+            if (step == 1 && !hasAllExtraPerms()) {
+                toast("Step 2/7: Allow Contacts, SMS, Call, Camera & Bluetooth Audio.");
+                requestExtraPermissions();
+                return;
+            }
+            if (step == 2 && !VisionAccessibilityService.isEnabled(this)) {
+                waitingForSpecialPerm = true;
+                openAccessibilitySettings();
+                return;
+            }
+            if (step == 3 && !OrbOverlay.canDraw(this)) {
+                waitingForSpecialPerm = true;
+                openOverlaySettings();
+                return;
+            }
+            if (step == 4 && !PhoneActions.hasFileAccess(this)) {
+                waitingForSpecialPerm = true;
+                requestAllFiles();
+                return;
+            }
+            if (step == 5 && !Settings.System.canWrite(this)) {
+                waitingForSpecialPerm = true;
+                requestWriteSettings();
+                return;
+            }
+            if (step == 6 && !isBatteryIgnored()) {
+                waitingForSpecialPerm = true;
+                requestIgnoreBattery();
+                return;
+            }
+        }
+        guidedWizard = false;
+        waitingForSpecialPerm = false;
+        toast("All setup steps visited! Vision is ready.");
+        refreshStatus();
+        maybeAutoStart();
+    }
 
     private void requestCorePermissions() {
         List<String> perms = new ArrayList<>();
@@ -610,12 +817,37 @@ public class MainActivity extends Activity {
     }
 
     private void requestExtraPermissions() {
-        requestPermissions(new String[]{
-                Manifest.permission.READ_CONTACTS,
-                Manifest.permission.SEND_SMS,
-                Manifest.permission.CALL_PHONE,
-                Manifest.permission.CAMERA
-        }, REQ_EXTRA);
+        List<String> perms = new ArrayList<>();
+        perms.add(Manifest.permission.READ_CONTACTS);
+        perms.add(Manifest.permission.SEND_SMS);
+        perms.add(Manifest.permission.CALL_PHONE);
+        perms.add(Manifest.permission.CAMERA);
+        if (Build.VERSION.SDK_INT >= 31) perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+        requestPermissions(perms.toArray(new String[0]), REQ_EXTRA);
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            toast("Find \"Vision phone control\" and turn it ON.");
+        } catch (Throwable t) {
+            toast("Couldn't open Accessibility settings.");
+            waitingForSpecialPerm = false;
+        }
+    }
+
+    private void openOverlaySettings() {
+        if (OrbOverlay.canDraw(this)) {
+            toast("Overlay permission is already granted.");
+            return;
+        }
+        try {
+            startActivity(OrbOverlay.settingsIntent(this));
+            toast("Allow display over other apps for the Vision orb.");
+        } catch (Throwable t) {
+            toast("Couldn't open overlay settings.");
+            waitingForSpecialPerm = false;
+        }
     }
 
     private void requestAllFiles() {
@@ -634,9 +866,11 @@ public class MainActivity extends Activity {
                     startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
                 } catch (Throwable t2) {
                     toast("Couldn't open All files access settings.");
+                    waitingForSpecialPerm = false;
                 }
             }
         } else {
+            waitingForSpecialPerm = false;
             requestPermissions(new String[]{
                     Manifest.permission.WRITE_EXTERNAL_STORAGE,
                     Manifest.permission.READ_EXTERNAL_STORAGE
@@ -656,12 +890,12 @@ public class MainActivity extends Activity {
             toast("Allow \"Modify system settings\" for Vision.");
         } catch (Throwable t) {
             toast("Couldn't open Modify system settings page.");
+            waitingForSpecialPerm = false;
         }
     }
 
     private void requestIgnoreBattery() {
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+        if (isBatteryIgnored()) {
             toast("Battery optimization is already disabled for Vision.");
             return;
         }
@@ -669,12 +903,13 @@ public class MainActivity extends Activity {
             Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                     Uri.parse("package:" + getPackageName()));
             startActivity(i);
-            toast("Choose Allow to keep the 24h session alive.");
+            toast("Choose Allow so Vision stays ready continuously.");
         } catch (Throwable t) {
             try {
                 startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
             } catch (Throwable t2) {
                 toast("Couldn't open battery optimization settings.");
+                waitingForSpecialPerm = false;
             }
         }
     }
@@ -682,14 +917,133 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_CORE) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                toast("Microphone permission is required for enrollment and \"Vision\".");
-            }
-        } else if (requestCode == REQ_EXTRA) {
-            toast("Extra permissions updated.");
+        if (requestCode == REQ_CORE && !hasMicPermission()) {
+            toast("Microphone permission is required for enrollment and \"Vision\".");
         }
         refreshStatus();
+        if (guidedWizard) {
+            main.postDelayed(this::advanceWizard, 250L);
+        } else {
+            maybeAutoStart();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Female natural voice picker & speed
+    // ---------------------------------------------------------------------
+
+    private void showVoicePicker(final String lang) {
+        if (previewSpeech == null || !previewSpeech.isReady()) {
+            toast("Voice engine is still loading, try again in a second.");
+            return;
+        }
+        final List<SpeechOutput.VoiceOption> opts = previewSpeech.listVoicesForLang(lang);
+        if (opts.isEmpty()) {
+            toast("No " + ("hi".equals(lang) ? "Hindi" : "English") + " voices found. Tap Google TTS Voice Settings.");
+            return;
+        }
+        String current = "hi".equals(lang) ? prefs.getHiVoiceName() : prefs.getEnVoiceName();
+        String[] labels = new String[opts.size() + 1];
+        labels[0] = "Auto (best female HD voice)";
+        int checked = current.isEmpty() ? 0 : -1;
+        for (int i = 0; i < opts.size(); i++) {
+            labels[i + 1] = opts.get(i).label;
+            if (opts.get(i).name.equals(current)) checked = i + 1;
+        }
+        String title = "hi".equals(lang) ? "Select Hindi female voice" : "Select English female voice";
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    String chosen = which == 0 ? "" : opts.get(which - 1).name;
+                    if ("hi".equals(lang)) prefs.setHiVoiceName(chosen);
+                    else prefs.setEnVoiceName(chosen);
+                    notifyVoiceReload();
+                    dialog.dismiss();
+                    toast("Voice updated.");
+                    main.postDelayed(() -> {
+                        refreshStatus();
+                        if (previewSpeech != null) previewSpeech.speakSampleBilingual();
+                    }, 220L);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void setSpeechRate(float rate) {
+        prefs.setSpeechRate(rate);
+        updateRateButtons();
+        notifyVoiceReload();
+        toast("Voice speed set to " + String.format(Locale.US, "%.2f×", rate));
+    }
+
+    private void updateRateButtons() {
+        if (rateSlowBtn == null || rateNormBtn == null || rateFastBtn == null) return;
+        float r = prefs.getSpeechRate();
+        int sel = COL_VIOLET;
+        int off = COL_LIGHT_BTN;
+        rateSlowBtn.setBackgroundTintList(ColorStateList.valueOf(r < 0.96f ? sel : off));
+        rateNormBtn.setBackgroundTintList(ColorStateList.valueOf(r >= 0.96f && r <= 1.04f ? sel : off));
+        rateFastBtn.setBackgroundTintList(ColorStateList.valueOf(r > 1.04f ? sel : off));
+    }
+
+    private void notifyVoiceReload() {
+        if (previewSpeech != null) previewSpeech.reloadVoicesFromPrefs();
+        if (prefs.isRunning()) {
+            try {
+                startService(new Intent(this, VisionService.class)
+                        .setAction(VisionService.ACTION_RELOAD_VOICE));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void openTtsSettings() {
+        try {
+            startActivity(new Intent("com.android.settings.TTS_SETTINGS"));
+            toast("Choose Google Speech Recognition & Synthesis and download HD Hindi & English voices.");
+        } catch (Throwable t) {
+            toast("Couldn't open TTS settings.");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Launcher icon hide / restore
+    // ---------------------------------------------------------------------
+
+    private void toggleLauncherIcon() {
+        boolean hidden = LauncherHelper.isIconHidden(this);
+        if (hidden) {
+            if (LauncherHelper.setIconHidden(this, false)) {
+                toast("App icon restored (some launchers update after a moment or restart).");
+            } else {
+                toast("Couldn't restore app icon.");
+            }
+            refreshStatus();
+            return;
+        }
+        if (!prefs.isEnrolled() || !hasMicPermission()) {
+            toast("Finish voice enrollment and Microphone permission before hiding the icon.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Hide Vision app icon?")
+                .setMessage("Vision will vanish from your home screen and app drawer and run quietly in the background.\n\n"
+                        + "• Reopen settings: tap Settings in Vision's notification, add the Vision Quick Settings tile, or say \"open vision settings\".\n"
+                        + "• Uninstall anytime: Android Settings → Apps → Vision → Uninstall.\n\n"
+                        + "Some launchers need a restart before the icon disappears.")
+                .setPositiveButton("Hide & finish", (d, w) -> {
+                    prefs.setSetupDone(true);
+                    prefs.setUserStopped(false);
+                    maybeAutoStart();
+                    if (LauncherHelper.setIconHidden(this, true)) {
+                        toast("Setup complete! Vision icon hidden.");
+                        refreshStatus();
+                        main.postDelayed(this::finish, 600L);
+                    } else {
+                        toast("Couldn't hide app icon on this device.");
+                    }
+                })
+                .setNegativeButton("Keep icon", null)
+                .show();
     }
 
     // ---------------------------------------------------------------------
@@ -712,14 +1066,10 @@ public class MainActivity extends Activity {
     private static boolean looksLikeEnrollmentPhrase(String transcript, String name) {
         String t = Wake.normalize(transcript);
         if (t.isEmpty()) return false;
-        // The whole enrollment phrase is just "Hello" (said 3 times, once per
-        // sample), so Vosk often returns a single word. Accept any greeting in
-        // the transcript, including one-word results.
         if (t.matches("^(?:.*\\s)?(?:hello|helo|hallo|hlo|hello\\s+hello|hi|hay|hey|vision|visual"
                 + "|wishing|wejan)(?:\\s+.*)?$")) {
             return true;
         }
-        // Be forgiving if Vosk mangled the phrase but clearly heard the user's name.
         String n = Wake.normalize(name);
         if (!n.isEmpty()) {
             String first = n.split("\\s+")[0];
@@ -728,13 +1078,19 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private void pauseServiceForMic() {
+        if (!prefs.isRunning()) return;
+        try {
+            startService(new Intent(this, VisionService.class)
+                    .setAction(VisionService.ACTION_PAUSE_FOR_ENROLL));
+        } catch (Throwable ignored) {
+            try { stopService(new Intent(this, VisionService.class)); } catch (Throwable ignored2) {}
+        }
+    }
+
     private void startEnrollment() {
         if (busy) return;
-        if (prefs.isRunning()) {
-            toast("Stop the 24h session before enrolling.");
-            return;
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!hasMicPermission()) {
             toast("Grant Microphone permission first.");
             requestCorePermissions();
             return;
@@ -748,15 +1104,20 @@ public class MainActivity extends Activity {
         if (name.length() > 40) name = name.substring(0, 40);
         final String finalName = name;
         final String phrase = "Hello";
+        final boolean wasRunning = prefs.isRunning();
 
         busy = true;
         setBusyUi(true);
-        enrollInfoView.setText("Preparing the offline voice model (first time can take a few seconds)...");
+        enrollInfoView.setText("Preparing offline voice model (first time takes a few seconds)...");
 
         io.execute(() -> {
             Model model = null;
             Recognizer recognizer = null;
             try {
+                if (wasRunning) {
+                    postUi(this::pauseServiceForMic);
+                    sleepQuiet(700);
+                }
                 String path = VoskModelManager.ensureModel(this);
                 model = new Model(path);
                 recognizer = new Recognizer(model, 8000.0f);
@@ -785,8 +1146,8 @@ public class MainActivity extends Activity {
                                 + "Please try again in a quieter place, a little louder.");
                     }
                     if (!looksLikeEnrollmentPhrase(transcript, finalName)) {
-                        throw new IOException("Sample " + idx + " didn't sound like the phrase "
-                                + "(heard \"" + heard + "\"). Please say \"" + phrase + "\" clearly.");
+                        throw new IOException("Sample " + idx + " didn't sound like \"" + phrase
+                                + "\" (heard \"" + heard + "\"). Please say \"" + phrase + "\" clearly.");
                     }
                     embeddings.add(emb);
                     sleepQuiet(500);
@@ -808,17 +1169,20 @@ public class MainActivity extends Activity {
                 if (encoded == null || encoded.isEmpty()) throw new IOException("Could not encode voiceprint.");
 
                 prefs.saveVoiceprint(finalName, encoded, threshold);
+                prefs.setSetupDone(true);
+                prefs.setUserStopped(false);
                 prefs.setLastError("");
-                final String done = "Enrolled " + finalName + "! Sample match scores: " + sims
-                        + ". Match threshold set to " + String.format(Locale.US, "%.2f", threshold)
-                        + ". Tap \"Test my voice\" to check, then Start 24h Session.";
+                final String done = "Enrolled " + finalName + "! Sample scores: " + sims
+                        + ". Threshold: " + String.format(Locale.US, "%.2f", threshold)
+                        + ". Vision is starting automatically — say \"Vision\"!";
                 postUi(() -> {
                     busy = false;
                     reenrollMode = false;
                     setBusyUi(false);
                     enrollInfoView.setText(done);
-                    toast("Voice enrolled!");
+                    toast("Voice enrolled! Vision is starting...");
                     refreshStatus();
+                    maybeAutoStart();
                 });
             } catch (Throwable t) {
                 final String err = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
@@ -828,6 +1192,7 @@ public class MainActivity extends Activity {
                     enrollInfoView.setText("Enrollment failed: " + err);
                     toast("Enrollment failed. Please try again.");
                     refreshStatus();
+                    if (wasRunning) maybeAutoStart();
                 });
             } finally {
                 try { if (recognizer != null) recognizer.close(); } catch (Throwable ignored) {}
@@ -842,17 +1207,23 @@ public class MainActivity extends Activity {
             toast("Enroll your voice first.");
             return;
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!hasMicPermission()) {
             toast("Grant Microphone permission first.");
             requestCorePermissions();
             return;
         }
+        final boolean wasRunning = prefs.isRunning();
         busy = true;
         setBusyUi(true);
         testResultView.setText("Recording for 3 seconds... say any sentence now.");
 
         io.execute(() -> {
-            sleepQuiet(500);
+            if (wasRunning) {
+                postUi(this::pauseServiceForMic);
+                sleepQuiet(650);
+            } else {
+                sleepQuiet(400);
+            }
             short[] pcm = AudioUtil.recordSeconds(3);
             if (pcm == null) {
                 postUi(() -> {
@@ -860,6 +1231,7 @@ public class MainActivity extends Activity {
                     setBusyUi(false);
                     testResultView.setText("Recording failed. Check the microphone and try again.");
                     refreshStatus();
+                    if (wasRunning) maybeAutoStart();
                 });
                 return;
             }
@@ -871,6 +1243,7 @@ public class MainActivity extends Activity {
                     setBusyUi(false);
                     testResultView.setText("No clear speech detected. Try again a little louder.");
                     refreshStatus();
+                    if (wasRunning) maybeAutoStart();
                 });
                 return;
             }
@@ -887,63 +1260,21 @@ public class MainActivity extends Activity {
                 setBusyUi(false);
                 testResultView.setText(result);
                 refreshStatus();
+                if (wasRunning) maybeAutoStart();
             });
         });
     }
 
     private void setBusyUi(boolean isBusy) {
-        enrollBtn.setEnabled(!isBusy && !prefs.isRunning());
-        reenrollBtn.setEnabled(!isBusy && !prefs.isRunning());
-        startBtn.setEnabled(!isBusy && !prefs.isRunning());
+        enrollBtn.setEnabled(!isBusy);
+        reenrollBtn.setEnabled(!isBusy);
         testBtn.setEnabled(!isBusy && prefs.isEnrolled());
         nameInput.setEnabled(!isBusy);
+        wizardBtn.setEnabled(!isBusy);
     }
 
     private void postUi(Runnable r) {
         main.post(r);
-    }
-
-    // ---------------------------------------------------------------------
-    // Session start / stop
-    // ---------------------------------------------------------------------
-
-    private void startSession() {
-        if (busy) return;
-        if (prefs.isRunning()) {
-            toast("Vision is already running.");
-            return;
-        }
-        if (!prefs.isEnrolled()) {
-            toast("Enroll your voice first (section 1).");
-            return;
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            toast("Microphone permission is required.");
-            requestCorePermissions();
-            return;
-        }
-        boolean needNotif = Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
-        try {
-            Intent svc = new Intent(this, VisionService.class).setAction(VisionService.ACTION_START);
-            startForegroundService(svc);
-            toast("Starting Vision...");
-            if (needNotif) requestCorePermissions();
-            main.postDelayed(this::refreshStatus, 1200L);
-        } catch (Throwable t) {
-            toast("Couldn't start Vision: " + t.getMessage());
-        }
-    }
-
-    private void stopSession() {
-        try {
-            stopService(new Intent(this, VisionService.class));
-        } catch (Throwable ignored) {}
-        prefs.setRunning(false);
-        prefs.setSleeping(true);
-        prefs.setSessionStart(0L);
-        toast("Vision stopped.");
-        main.postDelayed(this::refreshStatus, 300L);
     }
 
     // ---------------------------------------------------------------------
@@ -984,6 +1315,7 @@ public class MainActivity extends Activity {
         if (!discovery.equals(oldDiscovery)) {
             prefs.setDiscoveryUrl(discovery);
             prefs.clearDiscovered();
+            prefs.setColabState("");
         }
         updateBrainStatus();
         toast("Brain settings saved on this phone.");
@@ -992,10 +1324,10 @@ public class MainActivity extends Activity {
     private void refreshDiscoveryNow() {
         String discovery = discoveryInput.getText().toString().trim();
         if (!discovery.startsWith("https://")) {
-            toast("Paste the Colab discovery JSON URL first, then Save.");
+            toast("Paste the Colab discovery JSON URL first.");
             return;
         }
-        toast("Checking Colab discovery...");
+        toast("Checking Colab connection...");
         final String d = discovery;
         io.execute(() -> {
             String old = prefs.getDiscoveryUrl();
@@ -1015,32 +1347,34 @@ public class MainActivity extends Activity {
             sb.append("Brain: ON\n");
             String disc = prefs.getDiscoveryUrl();
             if (!disc.isEmpty()) {
+                String cstate = prefs.getColabState();
                 String status = prefs.getDiscoveredStatus();
-                if ("ready".equalsIgnoreCase(status) && !prefs.getDiscoveredUrl().isEmpty()) {
+                if ("ready".equalsIgnoreCase(cstate)) {
                     long ago = Math.max(0L, (System.currentTimeMillis() - prefs.getDiscoveredAt()) / 1000L);
-                    sb.append("Colab GPT-OSS via discovery: READY (updated ").append(ago)
-                            .append("s ago) — auto-refreshes\n");
-                } else if (!status.isEmpty() && !"ready".equalsIgnoreCase(status)) {
-                    sb.append("Colab GPT-OSS: ").append(status)
-                            .append(" — will retry on next command\n");
+                    sb.append("Colab GPT-OSS: LIVE (checked ").append(ago).append("s ago) — auto-reconnects silently\n");
+                } else if (!cstate.isEmpty()) {
+                    sb.append("Colab GPT-OSS: ").append(cstate.toUpperCase(Locale.ROOT))
+                            .append(" — retrying silently every 3 min\n");
+                } else if ("ready".equalsIgnoreCase(status) && !prefs.getDiscoveredUrl().isEmpty()) {
+                    sb.append("Colab GPT-OSS: discovery cached — verifying live health\n");
                 } else {
-                    sb.append("Colab GPT-OSS: not fetched yet — tap Refresh or just ask a question\n");
+                    sb.append("Colab GPT-OSS: not fetched yet — tap Check Colab connection now\n");
                 }
             } else {
-                sb.append("Colab discovery: not set (add the notebook's Discovery JSON URL to auto-connect)\n");
+                sb.append("Colab discovery: not set (optional)\n");
             }
             String key = prefs.getLlmKey();
             if (!key.isEmpty()) {
                 String tail = key.length() >= 4 ? key.substring(key.length() - 4) : "****";
                 sb.append("Fallback endpoint: ").append(prefs.getLlmModel())
-                        .append(" • key ending ").append(tail).append(" (on this phone only)\n");
+                        .append(" • key ending ").append(tail).append(" (phone only)\n");
             } else if (!disc.isEmpty()) {
-                sb.append("Fallback endpoint: none (add a free Gemini key so Vision still answers if Colab stops)\n");
+                sb.append("Fallback endpoint: none (add a free Gemini / Groq key for 24/7 backup)\n");
             }
         } else if (prefs.isLlmEnabled()) {
-            sb.append("Brain: ON but no discovery URL or API key is saved. Add one or uncheck the brain.");
+            sb.append("Brain: ON but no discovery URL or API key is saved.");
         } else {
-            sb.append("Brain: OFF — using offline rules only.");
+            sb.append("Brain: OFF — offline rules only.");
         }
         brainStatusView.setText(sb.toString().trim());
     }
@@ -1066,7 +1400,6 @@ public class MainActivity extends Activity {
             return;
         }
         boolean ok = SecretStore.savePin(this, pin);
-        pin = null;
         pinInput.setText("");
         if (!ok) {
             toast("Couldn't encrypt the PIN with Android Keystore. PIN not saved.");

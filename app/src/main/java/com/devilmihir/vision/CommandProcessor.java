@@ -244,13 +244,25 @@ public final class CommandProcessor {
         if (handleConfirmation(norm)) return;
         hideOrbForAction();
 
-        // ---- Session control ----
+        // ---- Vision control ----
         if (isStopSession(norm)) {
             host.requestStop();
             return;
         }
         if (isSleepCommand(norm)) {
             host.requestSleep();
+            return;
+        }
+        if (isOpenSettingsCommand(norm)) {
+            try {
+                android.content.Intent i = new android.content.Intent(ctx, MainActivity.class)
+                        .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                ctx.startActivity(i);
+            } catch (Throwable t) {
+                answerSpeak("I couldn't open Vision settings.");
+            }
             return;
         }
 
@@ -461,18 +473,25 @@ public final class CommandProcessor {
     // ---------------------------------------------------------------------
 
     private static boolean isStopSession(String n) {
-        return n.equals("stop") || n.equals("stop vision") || n.equals("stop listening")
-                || n.equals("stop session") || n.equals("stop working") || n.equals("stop now")
-                || n.equals("shut down vision") || n.equals("turn off vision")
-                || n.equals("band ho jao") || n.equals("band karo vision")
+        return n.equals("stop vision") || n.equals("stop listening")
+                || n.equals("stop working") || n.equals("shut down vision")
+                || n.equals("turn off vision") || n.equals("band karo vision")
                 || n.equals("exit vision") || n.equals("vision stop")
-                || n.equals("vision band karo") || n.equals("band karo");
+                || n.equals("vision band karo") || n.equals("vision off");
     }
 
     private static boolean isSleepCommand(String n) {
-        return n.equals("sleep") || n.equals("sleep mode") || n.equals("go to sleep")
-                || n.equals("so jao") || n.equals("so ja") || n.equals("so jao vision")
-                || n.equals("sleep now") || n.equals("rest now");
+        return n.equals("stop") || n.equals("sleep") || n.equals("sleep mode")
+                || n.equals("go to sleep") || n.equals("so jao") || n.equals("so ja")
+                || n.equals("so jao vision") || n.equals("sleep now") || n.equals("rest now")
+                || n.equals("chup") || n.equals("chup ho jao") || n.equals("ruk jao")
+                || n.equals("bas") || n.equals("bas karo") || n.equals("quiet");
+    }
+
+    private static boolean isOpenSettingsCommand(String n) {
+        return n.equals("vision settings") || n.equals("open vision settings")
+                || n.equals("show vision") || n.equals("show vision app")
+                || n.equals("open vision") || n.equals("open vision app");
     }
 
     private boolean handlePowerAndLock(String n) {
@@ -959,7 +978,7 @@ public final class CommandProcessor {
 
         long due = host.scheduleTask(command, seconds * 1000L);
         if (due <= 0L) {
-            answerSpeak("I couldn't schedule that. The session must be running and the delay under twenty four hours.");
+            answerSpeak("I couldn't schedule that. Vision must be running and the delay under twenty four hours.");
         }
         // Success is silent: scheduling is a pure action.
         return true;
@@ -1298,7 +1317,8 @@ public final class CommandProcessor {
                     + "brightness, torch, Wi-Fi and Bluetooth, control music, take photos, and schedule "
                     + "waiting tasks for up to twenty four hours. I can search and browse the internet, "
                     + "lock or unlock the phone with your saved PIN, manage files, call, text, uninstall "
-                    + "apps, and use the power menu. Say Vision to wake me, and stop vision to end the session. "
+                    + "apps, and use the power menu. Say Vision to wake me, and stop vision to turn me off. "
+                    + "Say open vision settings any time to adjust voice or permissions. "
                     + "Say type otp followed by the digits to enter a secret once without saving it. "
                     + "Connect a Colab or Gemini brain in settings for open-ended requests.");
             return true;
