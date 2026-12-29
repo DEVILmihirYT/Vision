@@ -57,7 +57,24 @@ jobs:
           test -f app/src/main/assets/model-en-in/conf/mfcc.conf
           du -sh app/src/main/assets/model-en-in
 
+      - name: Restore persistent signing keystore (if configured)
+        env:
+          KEYSTORE_B64: ${{ secrets.VISION_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/vision-release.p12"
+            echo "VISION_KEYSTORE_PATH=$RUNNER_TEMP/vision-release.p12" >> "$GITHUB_ENV"
+            echo "VISION_KEYSTORE_TYPE=PKCS12" >> "$GITHUB_ENV"
+            echo "Restored persistent signing keystore."
+          else
+            echo "No VISION_KEYSTORE_B64 secret set; falling back to debug signing."
+          fi
+
       - name: Build release APK
+        env:
+          VISION_KEYSTORE_PASS: ${{ secrets.VISION_KEYSTORE_PASS }}
+          VISION_KEY_ALIAS: ${{ secrets.VISION_KEY_ALIAS }}
+          VISION_KEY_PASS: ${{ secrets.VISION_KEY_PASS }}
         run: gradle --no-daemon assembleRelease
 
       - name: Prepare APK
@@ -86,22 +103,17 @@ jobs:
 
             **Download:** `Vision-${{ github.ref_name }}.apk` (arm64-v8a, Android 8.0+)
 
-            ### What's new in v1.3.1
-            - **No 24h session option or Start/Stop buttons:** Vision auto-starts once voice is enrolled and Microphone permission is granted, and runs continuously until you say **"stop vision"**, tap **Stop** in the notification, or toggle the **Vision Quick Settings tile**. Delayed/waiting tasks (up to 24h) remain built in automatically.
-            - **Setup once, icon-free mode:** after setup you can hide Vision's launcher icon from the home screen / app drawer while it stays installed in **Settings → Apps → Vision** for uninstall. Reach settings anytime via the notification **Settings** button, Quick Settings tile, or saying **"open vision settings"**.
-            - **Boot auto-start:** restarts automatically after phone reboot or app update (or shows a one-tap resume notification if Android 14/15 blocks background mic launch).
-            - **Guided one-shot permissions:** **"Grant All Permissions (guided setup)"** walks through mic, speaker/audio routing, Bluetooth audio, contacts, SMS, call, camera, Accessibility, orb overlay, all files, modify settings and battery optimization once during setup.
-            - **Strictly "Vision" wake word:** **"Hey Vision"**, **"Hi Vision"** and **"Ok Vision"** are now ignored — Vision wakes only on **"Vision"** (plus single-word Vosk variants) from your enrolled speaker. Enrollment remains **3× "Hello"**.
-            - **Natural female Hindi + English voices:** prefers Google Speech Recognition & Synthesis HD/neural **female** voices for both `hi-IN` and `en-IN` (with verified Google voice-code gender hints, natural pitch `1.00`, default speed `1.00×`, and speech text cleanup). Includes a **voice picker**, **speed presets**, **bilingual sample test**, and shortcut to Google TTS Voice Settings.
-            - **Silent Colab auto-reconnect & health check:** background check every 3 minutes with network detection and faster failover to your fallback Gemini/Groq key (zero permission popups).
-            - **Safer stop vs sleep:** bare **"stop"** puts Vision to sleep/quiet instead of shutting it down; say **"stop vision"** to turn Vision off fully.
-            - Keeps all v1.3.0 features: floating Vision orb with blur & live waves, corner mode in apps/games, barge-in, silent pure actions, streaming replies, Obscura browser support, Keystore PIN unlock, one-time OTP/password typing, and dark cosmic UI (Vision Portal logo unchanged).
+            ### What's new in v1.3.2
+            - **Live Screen Vision:** Vision can now *see* what is happening on your screen (images, icons, games, videos, UI) using Android 11+ `AccessibilityService.takeScreenshot()` — **no MediaProjection popup**. Say **"screen pe kya chal raha hai"**, **"screen dekho"**, **"what is on my screen"**, or **"ye kya hai"**. Banking/UPI/password screens are blocked automatically for privacy.
+            - **Built-in `video-eye` v0.1.6 engine:** native Android port of `DEVILmihirYT/video-eye` v0.1.6 with fixed-interval sampling (`0.1s` default on short clips) and exact near-duplicate frame dropping (`mean_min=0.15`, `frac_min=0.0005`, `delta>18` vs last kept frame). Say **"watch screen 5 seconds"** (live screen motion) or **"latest video dekho"** / **"analyze video ..."** (saved video files via `MediaMetadataRetriever`, zero ffmpeg needed).
+            - **Smart multimodal routing:** requests carrying screenshots or `video-eye` frames automatically prefer your direct vision-capable endpoint (e.g. free Gemini / Groq vision), while text-only requests keep Colab GPT-OSS 20B primary.
+            - **Persistent signing support:** supports a consistent PKCS12 keystore from GitHub Secrets (`VISION_KEYSTORE_B64`, etc.) so future updates install smoothly over each other without `"App not installed"` signature conflicts.
+            - Keeps all v1.3.1 features: no 24h session option or Start/Stop buttons (auto-starts & runs continuously, 24h built in for delayed tasks), strictly `"Vision"`-only wake word, natural female HI/EN voices with picker, guided one-shot permissions, Quick Settings tile, boot auto-start, optional icon-free mode, silent Colab health checks, orb + blur + barge-in.
 
             ### Setup after install
-            1. Open Vision, enter your name, and say **"Hello" 3 times**.
-            2. Tap **Grant All Permissions (guided setup)** once (mic, audio/BT, contacts/SMS/call/camera, Accessibility, orb overlay, all files, brightness, battery).
-            3. (Optional) Test/pick your **female Hindi & English voices** (section 3), save your PIN (section 4), and add your Colab Discovery JSON URL and/or free Gemini/Groq fallback key (section 6).
-            4. Tap **Finish Setup & Hide App Icon** (optional) and add the **Vision Quick Settings tile** for one-tap control. Vision runs automatically from there — say **"Vision"** followed by a command.
+            - **If upgrading from an older CI debug build** (`v1.1.1` / `v1.3.0` / `v1.3.1`): uninstall the old Vision app **once** first (older builds used random CI runner debug keys). With a persistent release secret configured, future updates install directly over each other.
+            - Complete 3× **"Hello"** enrollment → **Grant All Permissions (guided setup)**.
+            - For **Screen Vision & `video-eye`**, enable Accessibility and add a free **Gemini API key** in section 6 (Colab `gpt-oss:20b` is text-only).
 
             ### Honest limits
             - Android requires an **APK** for background mic, Accessibility, orb overlay and appearing in **Settings → Apps** (uninstall); hiding the icon removes it only from your home screen / app drawer.

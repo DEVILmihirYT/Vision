@@ -442,8 +442,9 @@ public class MainActivity extends Activity {
         brainCard.addView(body("Paste the \"Discovery JSON URL\" from your Colab notebook. Vision refreshes "
                 + "it silently in the background every 3 minutes with no permission popups, and reconnects "
                 + "automatically whenever the tunnel restarts. Add a free Gemini / Groq API key below as "
-                + "fallback so answers stay instant even if a free Colab VM is stopped or reclaimed by Google "
-                + "(a reclaimed free VM still needs Run all in Colab). Keys stay only on this phone."));
+                + "fallback — this is also required for live Screen Vision & video-eye v" + VideoEyeEngine.VERSION
+                + " (since Colab GPT-OSS 20B is text-only). A fully stopped free Colab VM still needs Run all "
+                + "in Colab. Keys stay only on this phone."));
 
         llmCheck = new CheckBox(this);
         llmCheck.setText("Enable cloud brain for questions & multi-step tasks");
@@ -683,6 +684,12 @@ public class MainActivity extends Activity {
                 .append(" • All files: ").append(files ? "ON" : "OFF").append('\n');
         sb.append("Modify settings: ").append(writeSet ? "ON" : "OFF")
                 .append(" • Battery opt off: ").append(battery ? "YES" : "NO").append('\n');
+        sb.append("Screen Vision + video-eye v").append(VideoEyeEngine.VERSION).append(": ")
+                .append(acc && Build.VERSION.SDK_INT >= 30 && !prefs.getLlmKey().isEmpty()
+                        ? "READY"
+                        : (!acc ? "Enable Accessibility"
+                        : (prefs.getLlmKey().isEmpty() ? "Add Gemini key (sec 6)" : "Android 11+ needed")))
+                .append('\n');
         sb.append("Contacts / SMS / Call / Camera").append(Build.VERSION.SDK_INT >= 31 ? " / BT" : "")
                 .append(": ").append(extras).append('/').append(extraTotal).append(" granted\n");
 

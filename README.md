@@ -21,7 +21,7 @@
 
 Grab the latest APK from **[Releases](https://github.com/DEVILmihirYT/Vision/releases/latest)**:
 
-- `Vision-v1.3.1.apk` — arm64-v8a, Android 8.0+ (API 26+), signed with the CI debug key for direct sideloading. Removes the 24h session option & Start/Stop buttons (auto-starts and runs continuously; 24h remains built in only for waiting tasks), adds guided one-shot permissions, strict `"Vision"`-only wake word, natural female HI/EN voice picker & tuning, silent Colab health checks, Quick Settings tile, boot auto-start, and optional icon-free setup.
+- `Vision-v1.3.2.apk` — arm64-v8a, Android 8.0+ (API 26+). Adds **Live Screen Vision** (`AccessibilityService.takeScreenshot()`, no MediaProjection popup), built-in **`video-eye` v0.1.6** engine (live screen watching + saved/latest video analysis with exact near-duplicate frame dropping), smart multimodal routing to Gemini/vision fallback, and persistent release-keystore signing support via GitHub Secrets (`VISION_KEYSTORE_B64`). *(If upgrading from an older random-debug-key build like v1.1.1/v1.3.0/v1.3.1, uninstall Vision once first.)*
 - Minimum tested target: Android 15 (moto g35 5G class device).
 
 ## First-time setup

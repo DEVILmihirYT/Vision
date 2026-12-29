@@ -316,8 +316,9 @@ public final class CommandProcessor {
         // ---- Photos (background camera capture) ----
         if (handlePhoto(norm)) return;
 
-        // ---- Screen reading / tap / type / scroll ----
-        if (handleReadScreen(norm)) return;
+        // ---- Live screen vision & video-eye v0.1.6 ----
+        if (handleVideoEye(original, lower, norm)) return;
+        if (handleReadScreen(original, norm)) return;
         if (handleScroll(norm)) return;
         if (handleTap(original, lower)) return;
         if (handleType(original, lower)) return;
@@ -1029,31 +1030,113 @@ public final class CommandProcessor {
     }
 
     // ---------------------------------------------------------------------
-    // Screen read / scroll / tap / type
+    // Screen vision / video-eye v0.1.6 / scroll / tap / type
     // ---------------------------------------------------------------------
 
-    private boolean handleReadScreen(String n) {
-        if (n.equals("read screen") || n.equals("read the screen") || n.equals("read screen aloud")
-                || n.equals("read what is on screen") || n.equals("read what is on the screen")
-                || n.equals("what is on screen") || n.equals("whats on screen")
-                || n.equals("what is on the screen") || n.equals("whats on the screen")
-                || n.equals("screen padho") || n.equals("padho screen")
-                || n.equals("tell me what is on the screen") || n.equals("screen read karo")) {
-            VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
-            if (acc == null) {
-                speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
-                return true;
-            }
-            String text = acc.getScreenText();
-            if (text == null || text.isEmpty()) {
-                answerSpeak("The screen has no readable text.");
-            } else {
-                if (text.length() > 900) text = text.substring(0, 900) + ", and more.";
-                answerSpeak("Screen says: " + text);
-            }
+    private boolean handleVideoEye(String original, String lower, String n) {
+        boolean watchLive = n.contains("watch screen") || n.contains("watch my screen")
+                || n.contains("watch the screen") || n.contains("watch this video")
+                || n.contains("watch what is happening") || n.contains("screen video dekho")
+                || n.contains("live screen dekho") || n.startsWith("watch for ");
+        boolean analyzeVid = n.contains("latest video") || n.contains("last video")
+                || n.contains("recent video") || n.contains("video eye")
+                || n.contains("analyze video") || n.contains("summarise video")
+                || n.contains("summarize video") || n.contains("is video me kya hai")
+                || n.contains("video me kya hai") || n.contains("video dekho")
+                || n.contains("video samjhao");
+        if (!watchLive && !analyzeVid) return false;
+
+        if (!llm.isConfigured()) {
+            answerSpeak("Video-eye ke frames samajhne ke liye Settings section 6 me ek free Gemini API key daal do.");
             return true;
         }
-        return false;
+        if (watchLive) {
+            VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+            if (acc == null) {
+                answerSpeak("Accessibility is off. Enable Vision phone control to watch the screen.");
+                return true;
+            }
+            if (acc.hasSensitiveScreen()) {
+                answerSpeak("Main banking ya password screen record nahi karti.");
+                return true;
+            }
+            double secs = 4.0;
+            Matcher m = Pattern.compile("(\\d{1,2})\\s*(?:s|sec|secs|second|seconds)").matcher(n);
+            if (m.find()) {
+                try { secs = Math.max(1.0, Math.min(15.0, Double.parseDouble(m.group(1)))); } catch (Throwable ignored) {}
+            }
+            hideOrbForAction();
+            try { Thread.sleep(180); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            VideoEyeEngine.PackResult pack = VideoEyeEngine.watchScreen(ctx, acc, secs, 0.6, 8);
+            llm.handleVisual(original, pack);
+            return true;
+        }
+
+        // Saved / latest video file analysis via video-eye v0.1.6.
+        String path = "latest";
+        Matcher fm = Pattern.compile("(?:analyze|summarize|summarise|video eye|watch)\\s+(?:the\\s+)?(?:video\\s+)?(.+\\.(?:mp4|mov|mkv|webm|3gp))$").matcher(lower);
+        if (fm.find()) {
+            String candidate = fm.group(1).trim();
+            java.io.File f = new java.io.File(candidate);
+            if (f.isFile()) path = f.getAbsolutePath();
+        }
+        VideoEyeEngine.PackResult pack = VideoEyeEngine.analyzeVideoFile(
+                ctx, path, VideoEyeEngine.DEFAULT_INTERVAL_SEC, 10);
+        llm.handleVisual(original, pack);
+        return true;
+    }
+
+    private boolean handleReadScreen(String original, String n) {
+        boolean readTextOnly = n.equals("read screen") || n.equals("read the screen")
+                || n.equals("read screen aloud") || n.equals("read what is on screen")
+                || n.equals("read what is on the screen") || n.equals("screen padho")
+                || n.equals("padho screen") || n.equals("screen read karo");
+        boolean visualScreen = n.equals("what is on screen") || n.equals("whats on screen")
+                || n.equals("what is on the screen") || n.equals("whats on the screen")
+                || n.equals("what is on my screen") || n.equals("whats on my screen")
+                || n.equals("tell me what is on the screen") || n.equals("screen pe kya hai")
+                || n.equals("screen par kya hai") || n.equals("screen pe kya chal raha hai")
+                || n.equals("screen par kya chal raha hai") || n.equals("screen me kya chal raha hai")
+                || n.equals("screen dekho") || n.equals("screen dekho to")
+                || n.equals("look at screen") || n.equals("look at my screen")
+                || n.equals("see screen") || n.equals("see my screen")
+                || n.equals("describe screen") || n.equals("describe my screen")
+                || n.equals("what is happening on screen") || n.equals("whats happening on screen")
+                || n.equals("whats playing") || n.equals("what is playing")
+                || n.equals("ye kya hai") || n.equals("yeh kya hai")
+                || n.equals("what is this");
+        if (!readTextOnly && !visualScreen) return false;
+
+        VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+        if (acc == null) {
+            speech.speak("Accessibility is off. Enable Vision's accessibility service first.");
+            return true;
+        }
+        String text = acc.getScreenText();
+        if (visualScreen && llm.isConfigured()) {
+            if (acc.hasSensitiveScreen()) {
+                answerSpeak("Main banking ya password screen ki photo nahi leti.");
+                return true;
+            }
+            hideOrbForAction();
+            try { Thread.sleep(180); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            byte[] jpg = acc.captureScreenJpeg(720, 70);
+            if (jpg != null && jpg.length > 0) {
+                llm.handleScreenQuestion(original, jpg, text);
+                return true;
+            }
+        }
+        if (text == null || text.isEmpty()) {
+            if (visualScreen && !llm.isConfigured()) {
+                answerSpeak("No readable text found. Add a free Gemini API key in Vision settings to let me see images and videos.");
+            } else {
+                answerSpeak("The screen has no readable text.");
+            }
+        } else {
+            if (text.length() > 900) text = text.substring(0, 900) + ", and more.";
+            answerSpeak("Screen says: " + text);
+        }
+        return true;
     }
 
     private boolean handleScroll(String n) {
@@ -1313,14 +1396,13 @@ public final class CommandProcessor {
         if (n.equals("help") || n.equals("what can you do") || n.equals("what can you do for me")
                 || n.equals("commands") || n.equals("features") || n.equals("kya kar sakte ho")
                 || n.equals("tum kya kar sakte ho")) {
-            answerSpeak("I can open apps, tap and type, scroll, read the screen, change volume, "
-                    + "brightness, torch, Wi-Fi and Bluetooth, control music, take photos, and schedule "
+            answerSpeak("I can open apps, tap and type, scroll, see your screen and watch videos with video-eye, "
+                    + "change volume, brightness, torch, Wi-Fi and Bluetooth, control music, take photos, and schedule "
                     + "waiting tasks for up to twenty four hours. I can search and browse the internet, "
                     + "lock or unlock the phone with your saved PIN, manage files, call, text, uninstall "
                     + "apps, and use the power menu. Say Vision to wake me, and stop vision to turn me off. "
-                    + "Say open vision settings any time to adjust voice or permissions. "
-                    + "Say type otp followed by the digits to enter a secret once without saving it. "
-                    + "Connect a Colab or Gemini brain in settings for open-ended requests.");
+                    + "Say screen pe kya hai, watch screen 5 seconds, or latest video dekho to use Vision Eye. "
+                    + "Say open vision settings any time to adjust voice or permissions.");
             return true;
         }
         if (n.equals("time") || n.equals("what time is it") || n.equals("whats the time")

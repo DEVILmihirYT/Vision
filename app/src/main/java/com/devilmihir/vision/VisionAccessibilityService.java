@@ -8,11 +8,17 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -24,6 +30,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Accessibility service used by Vision to read the screen, click text,
@@ -174,6 +184,118 @@ public class VisionAccessibilityService extends AccessibilityService {
             if (sb.length() > 3500) break;
         }
         return sb.toString().trim();
+    }
+
+    // ---------------------------------------------------------------------
+    // Live screen vision (Android 11+ AccessibilityService.takeScreenshot)
+    // ---------------------------------------------------------------------
+
+    private static final String[] SENSITIVE_PKG_HINTS = {
+            "phonepe", "paytm", "paisa", "gpay", "googlepay", "bhim", "upi",
+            "yono", "hdfc", "icici", "axis", "kotak", "netbanking", "sbi",
+            "cred", "mobikwik", "freecharge", "amazonpay", "paypal", "binance",
+            "coinbase", "zerodha", "groww", "angelone", "upstox", "bitwarden", "keepass"
+    };
+
+    /** True when the visible screen looks like a banking/UPI/wallet app or has a password box. */
+    public boolean hasSensitiveScreen() {
+        try {
+            String pkg = fgPackage;
+            if (pkg != null) {
+                String low = pkg.toLowerCase(Locale.ROOT);
+                for (String hint : SENSITIVE_PKG_HINTS) {
+                    if (low.contains(hint)) return true;
+                }
+            }
+            for (AccessibilityNodeInfo root : roots()) {
+                if (containsVisiblePassword(root, 0, new int[]{0})) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean containsVisiblePassword(AccessibilityNodeInfo node, int depth, int[] count) {
+        if (node == null || depth > 40 || count[0] > 800) return false;
+        count[0]++;
+        try {
+            if (node.isVisibleToUser() && node.isPassword()) return true;
+            int n = node.getChildCount();
+            for (int i = 0; i < n; i++) {
+                AccessibilityNodeInfo c = node.getChild(i);
+                if (c != null && containsVisiblePassword(c, depth + 1, count)) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * Captures the current screen as a software ARGB_8888 Bitmap scaled to maxWidth.
+     * Uses Android 11+ AccessibilityService.takeScreenshot() — no MediaProjection
+     * popup required. Call from a worker thread (blocks up to 3s).
+     */
+    public Bitmap captureScreenBitmap(int maxWidth) {
+        if (Build.VERSION.SDK_INT < 30) return null;
+        if (hasSensitiveScreen()) return null;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<Bitmap> outRef = new AtomicReference<>(null);
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final Executor exec = mainHandler::post;
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, exec, new TakeScreenshotCallback() {
+                @Override
+                public void onSuccess(ScreenshotResult result) {
+                    HardwareBuffer hb = null;
+                    Bitmap hw = null;
+                    Bitmap sw = null;
+                    try {
+                        hb = result.getHardwareBuffer();
+                        hw = Bitmap.wrapHardwareBuffer(hb, result.getColorSpace());
+                        if (hw != null) {
+                            sw = hw.copy(Bitmap.Config.ARGB_8888, false);
+                            if (sw != null && maxWidth > 0 && sw.getWidth() > maxWidth) {
+                                int newH = Math.max(1, Math.round(sw.getHeight() * (maxWidth / (float) sw.getWidth())));
+                                Bitmap scaled = Bitmap.createScaledBitmap(sw, maxWidth, newH, true);
+                                if (scaled != sw && !sw.isRecycled()) sw.recycle();
+                                outRef.set(scaled);
+                            } else {
+                                outRef.set(sw);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (hw != null && !hw.isRecycled()) {
+                            try { hw.recycle(); } catch (Throwable ignored) {}
+                        }
+                        if (hb != null) {
+                            try { hb.close(); } catch (Throwable ignored) {}
+                        }
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onFailure(int errorCode) {
+                    latch.countDown();
+                }
+            });
+            latch.await(3, TimeUnit.SECONDS);
+            return outRef.get();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Captures a JPEG screenshot of the current screen, or null if blocked/unavailable. */
+    public byte[] captureScreenJpeg(int maxWidth, int quality) {
+        Bitmap bmp = captureScreenBitmap(maxWidth);
+        if (bmp == null) return null;
+        try {
+            return VideoEyeEngine.encodeJpeg(bmp, maxWidth, quality);
+        } finally {
+            if (!bmp.isRecycled()) {
+                try { bmp.recycle(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private void collectText(AccessibilityNodeInfo node, StringBuilder sb, Set<String> seen,

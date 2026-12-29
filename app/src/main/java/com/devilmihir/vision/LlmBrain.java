@@ -5,6 +5,7 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.util.Base64;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -186,10 +187,13 @@ public final class LlmBrain {
             + "{\"type\":\"launch_url\",\"url\":\"https://...\"} {\"type\":\"search\",\"query\":\"...\"} "
             + "{\"type\":\"navigate\",\"place\":\"...\"} {\"type\":\"take_photo\",\"front\":false}\n"
             + "{\"type\":\"web_search\",\"query\":\"...\"} {\"type\":\"browse_page\",\"url\":\"https://...\"}\n"
+            + "{\"type\":\"see_screen\"} {\"type\":\"watch_screen\",\"seconds\":5} {\"type\":\"analyze_video\",\"path\":\"latest\"}\n"
             + "{\"type\":\"schedule\",\"seconds\":10,\"command\":\"take a photo\"} "
             + "{\"type\":\"remind\",\"seconds\":60,\"text\":\"drink water\"}\n"
             + "{\"type\":\"wait\",\"ms\":800} {\"type\":\"read_screen\"} {\"type\":\"sleep\"} {\"type\":\"stop\"}\n"
-            + "Rules: Prefer acting directly. Put read_screen last if you need to see the updated screen. "
+            + "Rules: Prefer acting directly. Put read_screen last if you need to see updated text; use see_screen to "
+            + "actually look at images/icons/games/UI on screen, watch_screen to observe live screen motion (video-eye), "
+            + "or analyze_video to inspect a saved/latest video file (video-eye v0.1.6). "
             + "For delayed/long tasks use schedule (up to 24h). Pure phone actions must be silent: when the "
             + "user only asks you to do something on the phone (open, tap, type, scroll, photo, schedule, etc.) "
             + "set \"say\":\"\" and put only the action(s). Only fill \"say\" when the user asked a question, "
@@ -212,6 +216,33 @@ public final class LlmBrain {
      *                       turns out to be answering instead of acting).
      */
     public void handle(String command, boolean conversational) {
+        handleInternal(command, conversational, null, "");
+    }
+
+    /** Sends a single live screenshot + Accessibility text to the vision brain. */
+    public void handleScreenQuestion(String command, byte[] screenJpeg, String screenText) {
+        List<VideoEyeEngine.FrameItem> imgs = null;
+        if (screenJpeg != null && screenJpeg.length > 0) {
+            imgs = new ArrayList<>(1);
+            imgs.add(new VideoEyeEngine.FrameItem(screenJpeg, 0.0));
+        }
+        String extra = "Live screenshot attached"
+                + (screenText != null && !screenText.isEmpty() ? " alongside visible screen text." : ".");
+        handleInternal(command, true, imgs, extra);
+    }
+
+    /** Sends a video-eye v0.1.6 timestamped frame pack to the vision brain. */
+    public void handleVisual(String command, VideoEyeEngine.PackResult pack) {
+        if (pack == null || !pack.ok()) {
+            speech.speak(pack != null && pack.error != null && !pack.error.isEmpty()
+                    ? pack.error : "I couldn't capture frames for that.");
+            return;
+        }
+        handleInternal(command, true, pack.frames, pack.aiContext);
+    }
+
+    private void handleInternal(String command, boolean conversational,
+                                List<VideoEyeEngine.FrameItem> initialImages, String extraContext) {
         final long epoch = cancelEpoch.get();
         boolean speak = conversational;
         if (speak) orbThinking(); else orbAction();
@@ -230,7 +261,9 @@ public final class LlmBrain {
             if (speak) speech.speak("Internet is offline right now.");
             return;
         }
-        List<Endpoint> chain = buildChain();
+        List<VideoEyeEngine.FrameItem> pendingImages = initialImages;
+        boolean everHadImages = (pendingImages != null && !pendingImages.isEmpty());
+        List<Endpoint> chain = buildChain(everHadImages);
         if (chain.isEmpty()) {
             if (colabCfg && !directCfg) {
                 speech.speak("Colab brain is not connected yet, and no fallback key is set. "
@@ -246,7 +279,7 @@ public final class LlmBrain {
         }
 
         String screen = readScreenText();
-        String resultsSummary = "";
+        String resultsSummary = (extraContext == null ? "" : extraContext);
         String lastSay = "";
         boolean lastSaySpoken = false;
         boolean anythingSpoken = false;
@@ -255,7 +288,9 @@ public final class LlmBrain {
         for (int round = 0; round < MAX_ROUNDS; round++) {
             String userMsg;
             if (round == 0) {
-                userMsg = "User command: \"" + command + "\"\n\nCurrent screen text:\n"
+                userMsg = "User command: \"" + command + "\""
+                        + (resultsSummary.isEmpty() ? "" : "\n\nVisual context:\n" + resultsSummary)
+                        + "\n\nCurrent screen text:\n"
                         + (screen.isEmpty() ? "(empty or unavailable)" : screen);
             } else {
                 userMsg = "User command: \"" + command + "\"\n\nActions / tool results so far:\n"
@@ -265,12 +300,21 @@ public final class LlmBrain {
             }
 
             if (isCancelled(epoch)) return;
+            List<VideoEyeEngine.FrameItem> imgsThisRound = pendingImages;
+            pendingImages = null;
+            boolean roundHasImages = imgsThisRound != null && !imgsThisRound.isEmpty();
+            if (roundHasImages) {
+                everHadImages = true;
+                chain = buildChain(true);
+            }
             SpeechStreamer streamer = new SpeechStreamer(speech, speak);
-            Outcome outcome = completeWithFailover(chain, userMsg, streamer::onPartialSay, epoch);
+            Outcome outcome = completeWithFailover(chain, userMsg, imgsThisRound, streamer::onPartialSay, epoch);
             if (isCancelled(epoch)) return;
             if (outcome.content == null) {
                 if (!streamer.hasSpoken()) {
-                    if (outcome.errorCode == 401 || outcome.errorCode == 403) {
+                    if (roundHasImages && outcome.colabConfigured && !outcome.directConfigured) {
+                        speech.speak("Images aur video dekhne ke liye Settings section 6 me ek free Gemini API key daal do. Colab model sirf text samajhta hai.");
+                    } else if (outcome.errorCode == 401 || outcome.errorCode == 403) {
                         speech.speak("The brain key was rejected. Check the API key or Colab discovery in Vision settings.");
                     } else if (outcome.errorCode == 429) {
                         speech.speak("The free brain limit was reached. Try again in a little while.");
@@ -447,6 +491,59 @@ public final class LlmBrain {
                             result = "Reading screen.";
                             break;
                         }
+                        case "see_screen": {
+                            VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+                            if (acc == null) {
+                                result = "Accessibility is off, cannot take screenshot.";
+                            } else if (acc.hasSensitiveScreen()) {
+                                result = "Blocked on a password or banking screen for privacy.";
+                            } else {
+                                orbAction();
+                                sleepQuiet(180);
+                                byte[] jpg = acc.captureScreenJpeg(720, 70);
+                                if (jpg != null && jpg.length > 0) {
+                                    List<VideoEyeEngine.FrameItem> shot = new ArrayList<>(1);
+                                    shot.add(new VideoEyeEngine.FrameItem(jpg, 0.0));
+                                    pendingImages = shot;
+                                    needsScreen = true;
+                                    needsContext = true;
+                                    result = "Live screenshot attached.";
+                                } else {
+                                    result = "Screenshot unavailable (Android 11+ required). Falling back to screen text.";
+                                    needsScreen = true;
+                                }
+                            }
+                            break;
+                        }
+                        case "watch_screen": {
+                            VisionAccessibilityService acc = VisionAccessibilityService.getInstance();
+                            double secs = a.optDouble("seconds", 4.0);
+                            orbAction();
+                            sleepQuiet(180);
+                            VideoEyeEngine.PackResult pack = VideoEyeEngine.watchScreen(ctx, acc, secs, 0.6, 8);
+                            if (pack.ok()) {
+                                pendingImages = pack.frames;
+                                needsScreen = true;
+                                needsContext = true;
+                                result = pack.aiContext;
+                            } else {
+                                result = pack.error;
+                            }
+                            break;
+                        }
+                        case "analyze_video": {
+                            String vpath = a.optString("path", "latest");
+                            double iv = a.optDouble("interval", VideoEyeEngine.DEFAULT_INTERVAL_SEC);
+                            VideoEyeEngine.PackResult pack = VideoEyeEngine.analyzeVideoFile(ctx, vpath, iv, 10);
+                            if (pack.ok()) {
+                                pendingImages = pack.frames;
+                                needsContext = true;
+                                result = pack.aiContext;
+                            } else {
+                                result = pack.error;
+                            }
+                            break;
+                        }
                         case "sleep": {
                             host.requestSleep();
                             result = "Going to sleep.";
@@ -601,7 +698,7 @@ public final class LlmBrain {
         return new Endpoint(url, key, model, true);
     }
 
-    private List<Endpoint> buildChain() {
+    private List<Endpoint> buildChain(boolean preferVisionDirect) {
         Endpoint colab = null;
         if (!prefs.getDiscoveryUrl().isEmpty()) {
             long age = System.currentTimeMillis() - prefs.getDiscoveredAt();
@@ -620,7 +717,12 @@ public final class LlmBrain {
         Endpoint direct = directEndpoint();
         List<Endpoint> chain = new ArrayList<>();
         boolean colabCoolingDown = System.currentTimeMillis() - lastColabFailureMs < COLAB_BACKOFF_MS;
-        if (colab != null && direct != null && colabCoolingDown) {
+        // Direct endpoint (Gemini / Groq vision) handles images natively, whereas
+        // Colab gpt-oss:20b is text-only — prefer direct when frames are attached.
+        if (preferVisionDirect && direct != null) {
+            chain.add(direct);
+            if (colab != null) chain.add(colab);
+        } else if (colab != null && direct != null && colabCoolingDown) {
             chain.add(direct);
             chain.add(colab);
         } else {
@@ -721,6 +823,7 @@ public final class LlmBrain {
     }
 
     private Outcome completeWithFailover(List<Endpoint> chain, String userMsg,
+                                         List<VideoEyeEngine.FrameItem> images,
                                          PartialSayCallback cb, long epoch) {
         int lastCode = 0;
         int i = 0;
@@ -731,7 +834,7 @@ public final class LlmBrain {
             }
             Endpoint ep = chain.get(i);
             try {
-                String content = requestCompletion(ep, userMsg, cb, epoch);
+                String content = requestCompletion(ep, userMsg, images, cb, epoch);
                 if (isCancelled(epoch)) {
                     return new Outcome(null, -1, !prefs.getDiscoveryUrl().isEmpty(),
                             !prefs.getLlmKey().isEmpty());
@@ -769,7 +872,7 @@ public final class LlmBrain {
                 if (fresh != null && (!fresh.url.equals(ep.url)
                         || !fresh.key.equals(ep.key) || !fresh.model.equals(ep.model))) {
                     try {
-                        String content = requestCompletion(fresh, userMsg, cb, epoch);
+                        String content = requestCompletion(fresh, userMsg, images, cb, epoch);
                         lastColabFailureMs = 0L;
                         prefs.setColabState("ready");
                         chain.set(i, fresh);
@@ -906,19 +1009,22 @@ public final class LlmBrain {
         }
     }
 
-    private String requestCompletion(Endpoint ep, String userMsg, PartialSayCallback cb, long epoch) throws Exception {
+    private String requestCompletion(Endpoint ep, String userMsg,
+                                     List<VideoEyeEngine.FrameItem> images,
+                                     PartialSayCallback cb, long epoch) throws Exception {
         if (isCancelled(epoch)) throw new CancelledException();
         URL url = new URL(ep.url);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         activeConn = conn;
         // Short timeouts keep Vision snappy: a dead Colab tunnel fails over quickly.
+        boolean hasImgs = images != null && !images.isEmpty();
         conn.setConnectTimeout(ep.colab ? 2200 : 6000);
-        conn.setReadTimeout(ep.colab ? 15000 : 22000);
+        conn.setReadTimeout(hasImgs ? 28000 : (ep.colab ? 15000 : 22000));
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         conn.setRequestProperty("Authorization", "Bearer " + ep.key);
         conn.setRequestProperty("Accept", "text/event-stream, application/json");
-        conn.setRequestProperty("User-Agent", "Vision/1.2");
+        conn.setRequestProperty("User-Agent", "Vision/1.3.2");
         conn.setRequestProperty("Connection", "keep-alive");
         conn.setDoOutput(true);
 
@@ -929,14 +1035,36 @@ public final class LlmBrain {
         messages.put(sys);
         JSONObject user = new JSONObject();
         user.put("role", "user");
-        user.put("content", userMsg);
+        if (hasImgs) {
+            JSONArray parts = new JSONArray();
+            JSONObject txtPart = new JSONObject();
+            txtPart.put("type", "text");
+            txtPart.put("text", userMsg);
+            parts.put(txtPart);
+            for (VideoEyeEngine.FrameItem f : images) {
+                if (f == null || f.jpeg == null || f.jpeg.length == 0) continue;
+                JSONObject tsPart = new JSONObject();
+                tsPart.put("type", "text");
+                tsPart.put("text", "[Frame @ " + VideoEyeEngine.fmtTs(f.timestampSec) + "]");
+                parts.put(tsPart);
+                JSONObject imgPart = new JSONObject();
+                imgPart.put("type", "image_url");
+                JSONObject urlObj = new JSONObject();
+                urlObj.put("url", "data:image/jpeg;base64," + Base64.encodeToString(f.jpeg, Base64.NO_WRAP));
+                imgPart.put("image_url", urlObj);
+                parts.put(imgPart);
+            }
+            user.put("content", parts);
+        } else {
+            user.put("content", userMsg);
+        }
         messages.put(user);
 
         JSONObject body = new JSONObject();
         body.put("model", ep.model);
         body.put("messages", messages);
         body.put("temperature", 0.15);
-        body.put("max_tokens", 360);
+        body.put("max_tokens", hasImgs ? 460 : 360);
         body.put("stream", true);
         if (ep.colab || ep.model.toLowerCase(Locale.ROOT).contains("gpt-oss")) {
             // Low reasoning effort keeps GPT-OSS replies fast for voice commands.
